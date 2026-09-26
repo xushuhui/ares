@@ -270,8 +270,11 @@ func TestLoggerWithHandlerError(t *testing.T) {
 	testError := errors.New("test handler error")
 
 	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Store error in request context to simulate Ares framework behavior
-		*r = *r.WithContext(context.WithValue(r.Context(), contextkeys.HandlerError, testError))
+		// Fill the error box the logger middleware installed on the request
+		// context, simulating what ares.wrapHandler does on a handler error.
+		if box, ok := r.Context().Value(contextkeys.HandlerError).(*contextkeys.ErrorBox); ok {
+			box.Err = testError
+		}
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 

@@ -139,12 +139,10 @@ type Ares struct {
 #### 2. **Context 结构体** - 请求上下文
 ```go
 type Context struct {
-    http.ResponseWriter  // 响应写入器
+    http.ResponseWriter  // 响应写入器（内部为 trackingWriter，Unwrap() 拿到的写入也会被追踪）
     Request *http.Request    // 请求对象
     logger  *slog.Logger     // 日志记录器
-    written bool             // 是否已写入响应
     store   map[string]any   // 键值存储（用于中间件间传递数据）
-    err     error            // 错误信息
 }
 ```
 
@@ -195,16 +193,19 @@ func wrapHandler(h Handler) http.HandlerFunc {
             // 自动记录日志
             logger.Error("handler error", "error", err)
 
-            // 自动返回错误响应
-            if !ctx.written {
-                ctx.JSON(http.StatusInternalServerError, map[string]string{
-                    "error": err.Error(),
-                })
+            // 自动返回错误响应；非 *errors.Error 一律返回通用信息，
+            // 避免把内部细节（如数据库连接串）泄露给客户端
+            if !ctx.isWritten() {
+                msg := "Internal Server Error"
+                code := http.StatusInternalServerError
+                if httpErr, ok := err.(*errors.Error); ok {
+                    code, msg = httpErr.Code, httpErr.Message
+                }
+                ctx.JSON(code, map[string]string{"error": msg})
             }
         }
     }
 }
-```
 
 2. **业务代码更清晰**
 ```go
@@ -276,14 +277,8 @@ func (g *Group) handle(method, pattern string, h Handler) {
     // 2. 包装 Handler
     wrappedHandler := g.ares.wrapHandler(h)
 
-    // 3. 从内到外应用组中间件
-    var handler http.Handler = wrappedHandler
-    for i := len(g.middlewares) - 1; i >= 0; i-- {
-        handler = g.middlewares[i](handler)
-    }
-
-    // 4. 注册到主路由器
-    g.ares.Method(method, fullPath, handler)
+    // 3. 中间件组合直接委托给 chi 的 With()，不再手动实现
+    g.ares.With(g.middlewares...).Method(method, fullPath, wrappedHandler)
 }
 ```
 

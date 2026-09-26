@@ -185,9 +185,13 @@ func TestLoggerMiddlewareWithHandlerError(t *testing.T) {
 		t.Errorf("Expected status 500, got %d", rr.Code)
 	}
 
-	// Check that error is in response
-	if !strings.Contains(rr.Body.String(), "test handler error") {
-		t.Error("Expected error message in response body")
+	// Generic (non-*errors.Error) failures must not leak internal details to
+	// the client; the raw message still reaches the logs (checked below).
+	if !strings.Contains(rr.Body.String(), "Internal Server Error") {
+		t.Error("Expected generic error message in response body")
+	}
+	if strings.Contains(rr.Body.String(), "test handler error") {
+		t.Error("Expected raw handler error not to be exposed in response body")
 	}
 
 	// Check that logger middleware logged the error

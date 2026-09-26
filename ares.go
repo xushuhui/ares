@@ -72,6 +72,17 @@ func defaultServerOptions() ServerOptions {
 	}
 }
 
+// resolveServerOptions applies opts on top of the defaults, in one place, so
+// callers that need the resolved ServerOptions (Run) and callers that just
+// want a Server (NewHTTPServer) don't each parse the same opts slice.
+func resolveServerOptions(opts ...Option) ServerOptions {
+	o := defaultServerOptions()
+	for _, fn := range opts {
+		fn(&o)
+	}
+	return o
+}
+
 // Ares is the main framework instance
 type Ares struct {
 	*chi.Mux
@@ -126,13 +137,14 @@ func (a *Ares) wrapHandler(h Handler) http.HandlerFunc {
 		defer ctx.release() // Return to pool after use
 
 		if err := h(ctx); err != nil {
-			// Store error in request context for middleware access (e.g. logger middleware).
-			// Mutation of *r is intentional: the logger middleware stores the same pointer
-			// before calling next, so mutating the struct lets it see the updated context
-			// without requiring ares.Context access.
-			*r = *r.WithContext(context.WithValue(r.Context(), contextkeys.HandlerError, err))
-
-			ctx.SetError(err)
+			// Record the error for the logger middleware, which runs as a plain
+			// http.Handler and never sees *ares.Context. The logger installs a
+			// contextkeys.ErrorBox on the request context before calling next;
+			// fill it in if present. See ErrorBox's doc comment for why a box
+			// (rather than a value set via "*r = ...") is required.
+			if box, ok := r.Context().Value(contextkeys.HandlerError).(*contextkeys.ErrorBox); ok {
+				box.Err = err
+			}
 
 			a.logger.Error("handler error",
 				"error", err,
@@ -140,9 +152,12 @@ func (a *Ares) wrapHandler(h Handler) http.HandlerFunc {
 				"method", r.Method,
 			)
 
-			if !ctx.written {
+			if !ctx.isWritten() {
 				code := http.StatusInternalServerError
-				msg := err.Error()
+				// Default to a generic message: err.Error() may contain internal
+				// details (DSNs, file paths, ...) that must not reach the client.
+				// Handlers that want a specific status/message use *errors.Error.
+				msg := "Internal Server Error"
 				var httpErr *aresErrors.Error
 				if errors.As(err, &httpErr) {
 					code = httpErr.Code
@@ -213,40 +228,15 @@ func (a *Ares) Group(pattern string, middlewares ...func(http.Handler) http.Hand
 // Run starts the HTTP server with graceful shutdown
 // Accepts optional configuration functions
 func (a *Ares) Run(addr string, opts ...Option) error {
-	// Get options for shutdown timeout
-	opt := defaultServerOptions()
-	for _, fn := range opts {
-		fn(&opt)
-	}
+	opt := resolveServerOptions(opts...)
+	server := newHTTPServer(addr, a, a.logger, opt)
 
-	// Create HTTP server
-	server := NewHTTPServer(addr, a, a.logger, opts...)
+	// Turn SIGINT/SIGTERM into ctx cancellation; Start honors ctx and runs the
+	// graceful shutdown itself, using opt.ShutdownTimeout as its deadline.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	// Start server in a goroutine
-	errChan := make(chan error, 1)
-	go func() {
-		if err := server.Start(context.Background()); err != nil {
-			errChan <- err
-		}
-	}()
-
-	// Wait for interrupt signal or server error
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(quit)
-
-	select {
-	case <-quit:
-		a.logger.Info("shutting down server...")
-	case err := <-errChan:
-		return err
-	}
-
-	// Graceful shutdown with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), opt.ShutdownTimeout)
-	defer cancel()
-
-	return server.Stop(ctx)
+	return server.Start(ctx)
 }
 
 // Use adds middleware to the group
@@ -290,16 +280,10 @@ func (g *Group) Group(pattern string, middlewares ...func(http.Handler) http.Han
 	}
 }
 
-// handle registers a route with the given method
+// handle registers a route with the given method, delegating middleware
+// composition to chi's own With() instead of reimplementing it.
 func (g *Group) handle(method, pattern string, h Handler) {
 	fullPath := g.prefix + pattern
 	wrappedHandler := g.ares.wrapHandler(h)
-
-	// Apply group middlewares in order
-	var handler http.Handler = wrappedHandler
-	for i := len(g.middlewares) - 1; i >= 0; i-- {
-		handler = g.middlewares[i](handler)
-	}
-
-	g.ares.Method(method, fullPath, handler)
+	g.ares.With(g.middlewares...).Method(method, fullPath, wrappedHandler)
 }

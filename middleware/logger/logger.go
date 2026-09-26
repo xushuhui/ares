@@ -2,6 +2,7 @@ package logger
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"log/slog"
 	"net"
@@ -54,7 +55,6 @@ type responseWriter struct {
 	http.ResponseWriter
 	statusCode   int
 	bytesWritten int64
-	request      *http.Request
 }
 
 func (rw *responseWriter) WriteHeader(code int) {
@@ -94,18 +94,6 @@ func (rw *responseWriter) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
 }
 
-// getHandlerError retrieves the error from request context if present
-func (rw *responseWriter) getHandlerError() error {
-	if rw.request != nil {
-		if err := rw.request.Context().Value(contextkeys.HandlerError); err != nil {
-			if e, ok := err.(error); ok {
-				return e
-			}
-		}
-	}
-	return nil
-}
-
 // New returns a middleware that logs HTTP requests using slog
 func New(opts ...Option) func(http.Handler) http.Handler {
 	o := &options{}
@@ -134,11 +122,18 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 			}
 			start := time.Now()
 
+			// Install an error box on the request context. The framework's
+			// handler wrapper fills it in if the handler returns an error; we
+			// read it back below via our own local reference, so this works
+			// even if intermediate middleware further down the chain calls
+			// r.WithContext (see contextkeys.ErrorBox's doc comment).
+			box := &contextkeys.ErrorBox{}
+			r = r.WithContext(context.WithValue(r.Context(), contextkeys.HandlerError, box))
+
 			// Wrap response writer to capture status code
 			rw := &responseWriter{
 				ResponseWriter: w,
 				statusCode:     http.StatusOK,
-				request:        r,
 			}
 			// Process request
 			next.ServeHTTP(rw, r)
@@ -159,8 +154,8 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 			)
 
 			// Add error field if present
-			if handlerErr := rw.getHandlerError(); handlerErr != nil {
-				fields = append(fields, "error", handlerErr.Error())
+			if box.Err != nil {
+				fields = append(fields, "error", box.Err.Error())
 			}
 
 			// Add custom fields if provided

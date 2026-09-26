@@ -1,11 +1,13 @@
 package ares
 
 import (
+	"bufio"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,23 +34,67 @@ const defaultMaxBodyBytes int64 = 4 << 20 // 4MB
 // defaultMaxMultipartMemory is the default memory limit for multipart form parsing.
 const defaultMaxMultipartMemory int64 = 32 << 20 // 32MB
 
+// trackingWriter wraps the underlying http.ResponseWriter so writes are
+// tracked in exactly one place, whether they arrive through Context's own
+// helpers (JSON, String, Redirect, File, Stream) or through a writer
+// obtained via Context.Unwrap(). This is the single source of truth for
+// "has a response already been written", which wrapHandler consults to
+// decide whether it may still send its own error response.
+type trackingWriter struct {
+	http.ResponseWriter
+	written bool
+}
+
+func (w *trackingWriter) WriteHeader(code int) {
+	if !w.written {
+		w.written = true
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *trackingWriter) Write(b []byte) (int, error) {
+	w.written = true
+	return w.ResponseWriter.Write(b)
+}
+
+// Flush and Hijack delegate through http.ResponseController so capabilities
+// of the real underlying writer (including ones reachable only via a further
+// Unwrap chain) are not lost just because this tracking layer sits in front
+// of it.
+func (w *trackingWriter) Flush() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *trackingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return http.NewResponseController(w.ResponseWriter).Hijack()
+}
+
+func (w *trackingWriter) ReadFrom(r io.Reader) (int64, error) {
+	w.written = true
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(w.ResponseWriter, r)
+}
+
+func (w *trackingWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // Context wraps http.ResponseWriter and http.Request with additional helper methods
 type Context struct {
-	http.ResponseWriter
-	Request *http.Request
-	logger  *slog.Logger
-	written bool
-	store   map[string]any // Key-value storage for passing data between middleware
-	err     error          // Handler error for middleware access
+	http.ResponseWriter // always a *trackingWriter; see NewContext
+	Request             *http.Request
+	logger              *slog.Logger
+	store               map[string]any // Key-value storage for passing data between middleware
 }
 
 // NewContext creates a new Context instance from the pool
 func NewContext(w http.ResponseWriter, r *http.Request, logger *slog.Logger) *Context {
 	ctx := contextPool.Get().(*Context)
-	ctx.ResponseWriter = w
+	ctx.ResponseWriter = &trackingWriter{ResponseWriter: w}
 	ctx.Request = r
 	ctx.logger = logger
-	ctx.written = false
 	if ctx.store == nil {
 		ctx.store = make(map[string]any)
 	}
@@ -60,8 +106,6 @@ func (c *Context) release() {
 	c.ResponseWriter = nil
 	c.Request = nil
 	c.logger = nil
-	c.written = false
-	c.err = nil
 	if len(c.store) > maxPooledStoreEntries {
 		c.store = nil
 	} else {
@@ -72,18 +116,11 @@ func (c *Context) release() {
 	contextPool.Put(c)
 }
 
-// WriteHeader overrides http.ResponseWriter.WriteHeader to track if response was written
-func (c *Context) WriteHeader(code int) {
-	if !c.written {
-		c.written = true
-		c.ResponseWriter.WriteHeader(code)
-	}
-}
-
-// Write overrides http.ResponseWriter.Write to track if response was written
-func (c *Context) Write(b []byte) (int, error) {
-	c.written = true
-	return c.ResponseWriter.Write(b)
+// isWritten reports whether a response has already been written, whether via
+// Context's own helpers or a writer obtained through Unwrap().
+func (c *Context) isWritten() bool {
+	tw, _ := c.ResponseWriter.(*trackingWriter)
+	return tw != nil && tw.written
 }
 
 // JSON sends a JSON response with the given status code
@@ -193,7 +230,6 @@ func (c *Context) Redirect(code int, url string) error {
 		code = http.StatusFound
 	}
 	http.Redirect(c.ResponseWriter, c.Request, url, code)
-	c.written = true
 	return nil
 }
 
@@ -221,7 +257,6 @@ func (c *Context) File(filepath string) error {
 	}
 
 	http.ServeContent(c.ResponseWriter, c.Request, stat.Name(), stat.ModTime(), file)
-	c.written = true
 	return nil
 }
 
@@ -343,19 +378,9 @@ func (c *Context) GetBool(key string) bool {
 	return false
 }
 
-// SetError sets an error in the context for middleware access
-func (c *Context) SetError(err error) {
-	c.err = err
-}
-
 // Flush sends any buffered content to the client
 func (c *Context) Flush() {
 	_ = http.NewResponseController(c.ResponseWriter).Flush()
-}
-
-// Error returns the error stored in the context
-func (c *Context) Error() error {
-	return c.err
 }
 
 // Unwrap returns the underlying http.ResponseWriter

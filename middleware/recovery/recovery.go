@@ -45,6 +45,33 @@ func WithRecoveryHandler(handler func(http.ResponseWriter, *http.Request, any)) 
 	}
 }
 
+// trackingResponseWriter records whether a response has already been
+// written, so the panic handler below doesn't write a fresh 500 body on top
+// of a response the handler already started sending (which would corrupt
+// the body or panic with "superfluous WriteHeader").
+type trackingResponseWriter struct {
+	http.ResponseWriter
+	written bool
+}
+
+func (w *trackingResponseWriter) WriteHeader(code int) {
+	w.written = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *trackingResponseWriter) Write(b []byte) (int, error) {
+	w.written = true
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *trackingResponseWriter) Flush() {
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *trackingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // New returns a middleware that recovers from panics
 func New(opts ...Option) func(http.Handler) http.Handler {
 	o := &options{
@@ -62,6 +89,8 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			tw := &trackingResponseWriter{ResponseWriter: w}
+
 			defer func() {
 				if err := recover(); err != nil {
 					// Build log fields
@@ -83,6 +112,13 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 						return
 					}
 
+					// If the handler already wrote part of the response before
+					// panicking, writing a fresh status/body now would corrupt
+					// it (or panic again with "superfluous WriteHeader").
+					if tw.written {
+						return
+					}
+
 					// Default recovery response
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusInternalServerError)
@@ -92,7 +128,7 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 				}
 			}()
 
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(tw, r)
 		})
 	}
 }

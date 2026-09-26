@@ -1000,13 +1000,13 @@ func TestContextWriteTracking(t *testing.T) {
 	defer ctx.release()
 
 	// Initially should not be written
-	if ctx.written {
+	if ctx.isWritten() {
 		t.Error("Expected written=false initially")
 	}
 
 	// WriteHeader should set written=true
 	ctx.WriteHeader(http.StatusOK)
-	if !ctx.written {
+	if !ctx.isWritten() {
 		t.Error("Expected written=true after WriteHeader")
 	}
 
@@ -1035,7 +1035,7 @@ func TestContextWriteMethod(t *testing.T) {
 		t.Errorf("Expected %d bytes written, got %d", len(content), n)
 	}
 
-	if !ctx.written {
+	if !ctx.isWritten() {
 		t.Error("Expected written=true after Write")
 	}
 

@@ -77,15 +77,14 @@ go get github.com/go-chi/chi/v5
 - Uses `sync.Pool` for object reuse (performance optimization)
 - Provides helper methods: `JSON()`, `Bind()`, `Param()`, `Query*()`, `FormValue()`, etc.
 - Key-value storage: `Set()`, `Get()`, `MustGet()`, `GetString()`, `GetInt()`, `GetBool()`
-- Error storage: `SetError()`, `Error()` for middleware access to handler errors
-- Tracks if response was written via `written` field to prevent double writes
+- Tracks if response was written via an internal `trackingWriter` (also reachable through `Unwrap()`), the single source of truth for "has a response been sent"
 - Static file serving: `Static()` for directories, `StaticFile()` for single files
-- Streaming support: `Flush()` for SSE/streaming, `Unwrap()` to access underlying ResponseWriter
+- Streaming support: `Flush()` for SSE/streaming, `Unwrap()` to access underlying ResponseWriter (writes through it are still tracked)
 
 **server.go** - Server lifecycle management
 - `Server` interface: `Start(context.Context)`, `Stop(context.Context)`
 - `httpServer` implements graceful shutdown with configurable timeouts
-- `NewHTTPServer()` creates server with options (read/write/idle/shutdown timeouts)
+- `NewHTTPServer()` creates server with options (read/write/idle/shutdown timeouts); `Start(ctx)` also runs graceful shutdown itself if `ctx` is canceled (e.g. via `Run()`'s signal handling)
 - Separation of concerns: Ares handles routing, Server handles lifecycle
 
 **errors/error.go** - HTTP error helpers
@@ -117,10 +116,9 @@ Located in `middleware/` directory:
 
 Handlers return `error`. The framework automatically:
 1. Logs the error with request details (path, method)
-2. Stores error in request context via `contextkeys.HandlerError` for middleware access
-3. Stores error in Context struct via `SetError()` for middleware access
-4. If response not yet written, sends 500 JSON error response
-5. Allows clean error propagation without manual error handling in each handler
+2. Fills in the `contextkeys.ErrorBox` the logger middleware installed on the request context (if the logger middleware is in use), so the logger can log the error even if other middleware between the logger and the handler wrapper substituted the request's context
+3. If response not yet written, sends a JSON error response — `*errors.Error` errors use their `Code`/`Message`; any other error gets a generic `500 Internal Server Error` body so internal details never reach the client (the full error is still logged server-side)
+4. Allows clean error propagation without manual error handling in each handler
 
 ### Context Pooling
 
@@ -141,8 +139,7 @@ Groups allow organizing routes with common prefix and middleware:
 
 ### Context Keys
 
-Uses typed key type for request-context keys to avoid collisions:
-- `contextkeys.HandlerError` (in `internal/contextkeys`): stores and retrieves handler errors across core and middleware
+- `contextkeys.HandlerError` (in `internal/contextkeys`): key for the `*contextkeys.ErrorBox` installed by the logger middleware and filled in by the framework
 
 ## Testing Patterns
 
@@ -170,13 +167,13 @@ app.ServeHTTP(rr, req)
 ## Important Implementation Details
 
 1. **Context lifecycle**: Always call `ctx.release()` after handler completes to return to pool
-2. **Error handling**: Handler errors are logged and auto-responded if response not written
+2. **Error handling**: Handler errors are logged and auto-responded if response not written; the response body never contains a plain error's raw message, only `*errors.Error`'s `Message`
 3. **Middleware order**: Applied in reverse order when wrapping handlers (LIFO)
-4. **Response tracking**: `written` flag prevents double writes and enables error auto-response
-5. **Chi integration**: Uses `chi.URLParam()` for route parameters, embeds `chi.Mux` for routing
-6. **Graceful shutdown**: `Run()` handles SIGINT/SIGTERM, uses context with timeout for shutdown
+4. **Response tracking**: `trackingWriter` is the single source of truth for "has a response been written", including writes made through `Unwrap()`
+5. **Chi integration**: Uses `chi.URLParam()` for route parameters, embeds `chi.Mux` for routing; `Group` delegates middleware composition to chi's own `With()`
+6. **Graceful shutdown**: `Run()` cancels a context on SIGINT/SIGTERM; `Server.Start(ctx)` honors that cancellation and runs the graceful shutdown itself
 7. **Context keys**: Uses typed key values for context keys to avoid collisions (e.g., `contextkeys.HandlerError`)
-8. **Error propagation**: Handler errors stored in both request context (via `contextkeys.HandlerError`) and Context struct (via `SetError()`) for middleware access
+8. **Error propagation**: A single `contextkeys.ErrorBox`, installed by the logger middleware and filled in by the framework, is the only channel handler errors travel through to reach middleware
 
 ## Related Repositories
 
