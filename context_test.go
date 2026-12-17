@@ -11,7 +11,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -381,35 +380,6 @@ func TestContextQueryFloat(t *testing.T) {
 	// Test missing parameter
 	if missing := ctx.QueryFloat("missing", 75.0); missing != 75.0 {
 		t.Errorf("Expected default value 75.0 for missing parameter, got %f", missing)
-	}
-}
-
-func TestContextFormValue(t *testing.T) {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-
-	// Create form data
-	form := url.Values{}
-	form.Add("username", "johndoe")
-	form.Add("email", "john@example.com")
-
-	req := newTestReq("POST", "/test", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	w := httptest.NewRecorder()
-	ctx := NewContext(w, req, logger)
-	defer ctx.release()
-
-	// Test existing form values
-	if username := ctx.FormValue("username"); username != "johndoe" {
-		t.Errorf("Expected username='johndoe', got '%s'", username)
-	}
-
-	if email := ctx.FormValue("email"); email != "john@example.com" {
-		t.Errorf("Expected email='john@example.com', got '%s'", email)
-	}
-
-	// Test missing form value
-	if missing := ctx.FormValue("missing"); missing != "" {
-		t.Errorf("Expected empty string for missing form value, got '%s'", missing)
 	}
 }
 

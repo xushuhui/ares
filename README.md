@@ -6,12 +6,12 @@ A lightweight, zero-dependency Go web framework built on `net/http`.
 
 ## Features
 
-- **Lightweight**: Go 1.24.5 or later, standard library only
+- **Lightweight**: Go 1.27.0 or later, standard library only
 - **Standard Library First**: Uses Go's standard library (slog, encoding/json)
 - **Simple API**: Clean and intuitive handler signature
 - **Routing**: HTTP method matching and named parameters with `http.ServeMux`
 - **Graceful Shutdown**: Built-in support for graceful server shutdown
-- **Middleware**: Logger, Recovery, and CORS middleware included
+- **Middleware**: Logger and Recovery middleware included
 - **Rich Ecosystem**: Extended middleware and application templates available
 
 ## Installation
@@ -156,7 +156,6 @@ func Upload(ctx *ares.Context) error {
 - `ctx.QueryInt(key string, default int)` - Get query as int
 - `ctx.QueryBool(key string, default bool)` - Get query as bool
 - `ctx.QueryFloat(key string, default float64)` - Get query as float64
-- `ctx.FormValue(key)` is deprecated. Check errors from `Request.ParseForm` or `ctx.MultipartForm()` instead.
 - `ctx.Bind(v any)` - Decode JSON request body
 - `ctx.Cookie(name string)` - Get cookie
 - `ctx.GetHeader(key string)` - Get request header
@@ -348,8 +347,9 @@ app.Use(recovery.New(
 - `WithRecoveryHandler(func)` - Custom recovery handler
 
 When a panic occurs:
+- Re-panics `http.ErrAbortHandler` untouched per the `net/http` contract
 - Logs the error with optional stack trace
-- Returns `{"error":"Internal Server Error"}` with HTTP 500
+- Returns `{"error":"Internal Server Error"}` with HTTP 500 (when no response has been written yet)
 - Prevents the server from crashing
 
 #### Extended Middleware
@@ -362,6 +362,7 @@ import (
     "github.com/xushuhui/ares-contrib/middleware/jwt"
     "github.com/xushuhui/ares-contrib/middleware/ratelimiter"
     "github.com/xushuhui/ares-contrib/middleware/gzip"
+    "github.com/xushuhui/ares-contrib/middleware/secure"
 )
 
 // CORS
@@ -544,51 +545,27 @@ This design allows for:
 - **Explicit control**: Clear ownership of server lifecycle
 
 
-## Example
+## Examples
 
-See [examples/basic/main.go](examples/basic/main.go) for a complete example.
-
-Run the example:
-
-```bash
-cd examples/basic
-go run main.go
-```
-
-Test the endpoints:
-
-```bash
-# Health check
-curl http://localhost:8080/health
-
-# Get user
-curl http://localhost:8080/users/123
-
-# Create user
-curl -X POST http://localhost:8080/users \
-  -H "Content-Type: application/json" \
-  -d '{"name":"John","age":30}'
-
-# Test panic recovery
-curl http://localhost:8080/panic
-```
+- Complete middleware example: `examples/basic` in [ares-contrib](https://github.com/xushuhui/ares-contrib)
+- Production layered API template: [ares-layout](https://github.com/xushuhui/ares-layout)
 
 ## Project Structure
 
 ```
 ares/
-├── ares.go              # Framework core
-├── context.go           # Enhanced context
-├── server.go            # Server interface and HTTP implementation
-├── middleware/          # Core middleware
-│   ├── logger/          # Request logging
-│   │   ├── logger.go
-│   │   └── logger_test.go
-│   └── recovery/        # Panic recovery
-│       ├── recovery.go
-│       └── recovery_test.go
-└── examples/            # Example applications
-    └── basic/
+├── ares.go                  # Framework core, route groups, error wrapping
+├── router.go                # http.ServeMux routing and middleware chaining
+├── context.go               # Pooled request/response Context helpers
+├── limits.go                # Body and multipart upload limits
+├── server.go                # Server interface and graceful HTTP shutdown
+├── errors/                  # Structured HTTP error helpers
+├── internal/
+│   ├── contextkeys/         # Typed context keys (HandlerError box)
+│   └── responsewriter/      # Shared response status/bytes/written tracking
+└── middleware/              # Core zero-dependency middleware
+    ├── logger/              # Request logging (slog)
+    └── recovery/            # Panic recovery
 ```
 
 **Note**: Extended middleware (CORS, JWT, Rate Limiting, etc.) is now available in the separate [ares-contrib](https://github.com/xushuhui/ares-contrib) repository.
@@ -639,13 +616,12 @@ The Ares ecosystem includes additional tools and resources to help you build pro
 
 Extended middleware collection for Ares providing production-ready middleware:
 
-- **Request ID** - Unique request tracking with UUID generation
+- **Request ID** - Unique request tracking with stdlib `crypto/rand` UUID v4 generation
 - **Secure Headers** - Security headers (CSP, HSTS, X-Frame-Options, etc.)
 - **CORS** - Cross-Origin Resource Sharing with configurable options
 - **JWT** - Token-based authentication with custom claims support
 - **Rate Limiter** - Token bucket rate limiting per IP/key
 - **GZIP** - Response compression with intelligent exclusions
-- **Body Limit** - Request body size limiting to prevent DoS
 
 **Installation:**
 ```bash
@@ -675,17 +651,15 @@ Production-ready application template demonstrating best practices for structuri
 
 - **Clean Architecture** - 4-layer architecture (Server → Handler → Biz → Data)
 - **Type-Safe SQL** - Using sqlc for compile-time safe database queries
-- **Redis Caching** - Integrated caching layer for performance
-- **Configuration Management** - YAML-based configuration
+- **Configuration Management** - Standard library JSON configuration (`config/config.json`)
 - **Example CRUD** - Complete user management with MySQL
-- **Docker Support** - Containerized development environment
+- **Docker Support** - Containerized MySQL development environment
 
 **Features:**
 - ✅ Clean Architecture pattern (inspired by go-kratos)
 - ✅ RESTful API with proper HTTP semantics
 - ✅ Database integration (MySQL + sqlc)
-- ✅ Redis caching layer
-- ✅ OpenAPI/Swagger documentation
+- ✅ OpenAPI 3.0 JSON documentation (`openapi.json` via `aresctl openapi`)
 - ✅ Production-ready error handling and logging
 
 **Quick Start:**
@@ -700,12 +674,12 @@ go run main.go
 
 ### 🛠️ [Aresctl](https://github.com/xushuhui/aresctl)
 
-Command-line tool for Ares framework development:
+Zero-dependency CLI tool for Ares framework development (Go standard library only):
 
-- **OpenAPI Generation** - Automatically generate OpenAPI 3.0 specifications from Go code
-- **Code Analysis** - Parse route definitions and API structures
-- **Convention-based** - Works seamlessly with ares-layout project structure
-- **Fast & Lightweight** - Minimal dependencies, quick execution
+- **Project Scaffolding** - Initialize new projects from `ares-layout` (`aresctl new`)
+- **Code Generation** - Generate handler and CRUD boilerplate (`aresctl generate`)
+- **OpenAPI JSON Generation** - Generate `openapi.json` from route definitions and API structs (`aresctl openapi`)
+- **Fast & Lightweight** - Zero third-party dependencies
 
 **Installation:**
 ```bash
@@ -714,7 +688,13 @@ go install github.com/xushuhui/aresctl@latest
 
 **Usage:**
 ```bash
-# Generate OpenAPI documentation
+# Create a new project
+aresctl new myproject
+
+# Generate handler or CRUD boilerplate
+aresctl generate crud product
+
+# Generate OpenAPI 3.0 JSON documentation (openapi.json)
 aresctl openapi
 
 # View help
@@ -722,18 +702,16 @@ aresctl --help
 ```
 
 **Features:**
-- ✅ Automatic OpenAPI 3.0 spec generation
-- ✅ Route and handler analysis
-- ✅ Request/Response schema extraction
-- ✅ Tag-based endpoint grouping
-- 🚧 Project scaffolding (coming soon)
-- 🚧 Code generation (coming soon)
+- ✅ Project scaffolding from `ares-layout`
+- ✅ Handler and CRUD boilerplate generation
+- ✅ Automatic OpenAPI 3.0 JSON spec generation (`openapi.json`)
+- ✅ Route, handler, schema, and tag analysis
 
 [→ View Repository](https://github.com/xushuhui/aresctl#readme)
 
 ### Additional Resources
 
-- **Examples**: Check the [examples/](examples/) directory for usage examples
+- **Examples**: See `examples/basic` in [ares-contrib](https://github.com/xushuhui/ares-contrib) and [ares-layout](https://github.com/xushuhui/ares-layout)
 - **Documentation**: Visit the [Wiki](https://github.com/xushuhui/ares/wiki) for detailed documentation
 - **Issues**: Report bugs or request features on [GitHub Issues](https://github.com/xushuhui/ares/issues)
 

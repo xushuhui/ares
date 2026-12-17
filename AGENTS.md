@@ -75,7 +75,7 @@ go list -m all
 **context.go** - Enhanced request context
 - `Context` wraps http.ResponseWriter and http.Request
 - Uses `sync.Pool` for object reuse (performance optimization)
-- Provides helper methods: `JSON()`, `Bind()`, `Param()`, `Query*()`, `FormValue()`, etc.
+- Provides helper methods: `JSON()`, `Bind()`, `Param()`, `Query*()`, etc.
 - Key-value storage: `Set()`, `Get()`, `MustGet()`, `GetString()`, `GetInt()`, `GetBool()`
 - Tracks if response was written via an internal `internal/responsewriter.Writer` (also reachable through `Unwrap()`), the single source of truth for "has a response been sent"
 - Static file serving: `Static()` for directories, `StaticFile()` for single files
@@ -105,9 +105,10 @@ Located in `middleware/` directory:
 - Accesses handler errors from request context via typed key `contextkeys.HandlerError`
 
 **recovery/** - Panic recovery middleware
-- Recovers from panics to prevent server crashes
+- Re-panics `http.ErrAbortHandler` per the `net/http` contract
+- Recovers from other panics to prevent server crashes
 - Logs error with optional stack trace
-- Returns JSON error response: `{"error":"Internal Server Error"}`
+- Returns JSON error response: `{"error":"Internal Server Error"}` when no response has been written yet
 - Configurable: custom logger, enable/disable stack trace, custom recovery handler
 
 **Extended middleware** (CORS, JWT, rate limiting, etc.) lives in separate `ares-contrib` repository.
@@ -177,5 +178,8 @@ app.ServeHTTP(rr, req)
 
 ## Related Repositories
 
-- **ares-contrib**: Extended middleware (CORS, JWT, rate limiting, gzip, secure headers)
+- **ares-home**: Cross-repo workspace entry, shared Go/architecture docs, and read-only checks
+- **ares-contrib**: Extended middleware (CORS, JWT, requestid, rate limiting, gzip, secure headers)
+- **ares-layout**: Production 4-layer application template (MySQL + sqlc, JSON config, OpenAPI JSON)
+- **aresctl**: Zero-dependency CLI tool (`new`, `generate`, `openapi` -> `openapi.json`)
 - Middleware references in README point to `github.com/xushuhui/ares-contrib/middleware/*`

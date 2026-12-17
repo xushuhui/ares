@@ -3,6 +3,7 @@ package ares
 import (
 	"cmp"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log/slog"
@@ -92,18 +93,14 @@ func (c *Context) JSON(code int, v any) error {
 // Exactly one JSON value and optional whitespace must fit the configured limit.
 func (c *Context) Bind(v any) error {
 	r := http.MaxBytesReader(c.ResponseWriter, c.Request.Body, c.limits.body)
-	dec := json.NewDecoder(r)
-	err := dec.Decode(v)
+	err := jsonv2.UnmarshalRead(r, v, json.DefaultOptionsV1())
 	if err == nil {
-		// Only whitespace is valid after the first JSON value.
-		err = dec.Decode(new(json.RawMessage))
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
+		return nil
 	}
-	var tooLarge *http.MaxBytesError
-	var invalidTarget *json.InvalidUnmarshalError
-	if errors.As(err, &tooLarge) || errors.As(err, &invalidTarget) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return err
+	}
+	if _, ok := errors.AsType[*json.InvalidUnmarshalError](err); ok {
 		return err
 	}
 	return aresErrors.BadRequest("invalid JSON body")
@@ -149,19 +146,6 @@ func (c *Context) QueryFloat(key string, defaultValue float64) float64 {
 		return f
 	}
 	return defaultValue
-}
-
-// FormValue returns the form value for the given key.
-//
-// Deprecated: use Request.ParseForm with Request.PostForm.Get or MultipartForm
-// so callers can distinguish parse failures from missing values.
-func (c *Context) FormValue(key string) string {
-	if isMultipart(c.Request) {
-		if _, err := c.MultipartForm(); err != nil {
-			return ""
-		}
-	}
-	return c.Request.FormValue(key)
 }
 
 // Logger returns the logger instance

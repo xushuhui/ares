@@ -6,12 +6,12 @@
 
 ## 特性
 
-- **轻量级**：仅需 Go 1.24.5 或更高版本的标准库
+- **轻量级**：仅需 Go 1.27.0 或更高版本的标准库
 - **标准库优先**：使用 Go 标准库（slog、encoding/json）
 - **简洁的 API**：清晰直观的处理器签名
 - **路由**：使用 `http.ServeMux` 匹配 HTTP 方法和路径参数
 - **优雅关闭**：内置优雅关闭服务器支持
-- **中间件**：包含日志、恢复和 CORS 中间件
+- **中间件**：包含日志和恢复中间件
 - **丰富的生态系统**：提供扩展中间件和应用模板
 
 ## 安装
@@ -156,7 +156,6 @@ func Upload(ctx *ares.Context) error {
 - `ctx.QueryInt(key string, default int)` - 获取查询参数为 int 类型
 - `ctx.QueryBool(key string, default bool)` - 获取查询参数为 bool 类型
 - `ctx.QueryFloat(key string, default float64)` - 获取查询参数为 float64 类型
-- `ctx.FormValue(key)` 已弃用。建议显式调用 `Request.ParseForm` 或 `ctx.MultipartForm()` 并检查错误。
 - `ctx.Bind(v any)` - 解码 JSON 请求体
 - `ctx.Cookie(name string)` - 获取 cookie
 - `ctx.GetHeader(key string)` - 获取请求头
@@ -348,8 +347,9 @@ app.Use(recovery.New(
 - `WithRecoveryHandler(func)` - 自定义恢复处理器
 
 当发生 panic 时：
+- 按 `net/http` 约定对 `http.ErrAbortHandler` 原样重新 panic，不吞掉
 - 记录错误和可选的堆栈跟踪
-- 返回 `{"error":"Internal Server Error"}` 和 HTTP 500
+- 尚未写入响应时返回 `{"error":"Internal Server Error"}` 和 HTTP 500
 - 防止服务器崩溃
 
 #### 扩展中间件
@@ -362,6 +362,7 @@ import (
     "github.com/xushuhui/ares-contrib/middleware/jwt"
     "github.com/xushuhui/ares-contrib/middleware/ratelimiter"
     "github.com/xushuhui/ares-contrib/middleware/gzip"
+    "github.com/xushuhui/ares-contrib/middleware/secure"
 )
 
 // CORS
@@ -546,49 +547,25 @@ server.Stop(ctx)
 
 ## 示例
 
-查看 [examples/basic/main.go](examples/basic/main.go) 获取完整示例。
-
-运行示例：
-
-```bash
-cd examples/basic
-go run main.go
-```
-
-测试端点：
-
-```bash
-# 健康检查
-curl http://localhost:8080/health
-
-# 获取用户
-curl http://localhost:8080/users/123
-
-# 创建用户
-curl -X POST http://localhost:8080/users \
-  -H "Content-Type: application/json" \
-  -d '{"name":"John","age":30}'
-
-# 测试 panic 恢复
-curl http://localhost:8080/panic
-```
+- 完整中间件示例：[ares-contrib](https://github.com/xushuhui/ares-contrib) 中的 `examples/basic`
+- 生产级分层应用模板：[ares-layout](https://github.com/xushuhui/ares-layout)
 
 ## 项目结构
 
 ```
 ares/
-├── ares.go              # 框架核心
-├── context.go           # 增强的上下文
-├── server.go            # 服务器接口和 HTTP 实现
-├── middleware/          # 核心中间件
-│   ├── logger/          # 请求日志
-│   │   ├── logger.go
-│   │   └── logger_test.go
-│   └── recovery/        # Panic 恢复
-│       ├── recovery.go
-│       └── recovery_test.go
-└── examples/            # 示例应用
-    └── basic/
+├── ares.go                  # 框架核心、路由组与统一错误处理
+├── router.go                # http.ServeMux 路由与中间件链
+├── context.go               # 基于 sync.Pool 复用的请求上下文
+├── limits.go                # JSON 请求体与 multipart 上传限制
+├── server.go                # Server 接口与优雅关闭实现
+├── errors/                  # 结构化 HTTP 错误定义
+├── internal/
+│   ├── contextkeys/         # 类型化 context key（HandlerError 传递）
+│   └── responsewriter/      # 共享响应状态、字节数与已写入追踪
+└── middleware/              # 零依赖核心中间件
+    ├── logger/              # 访问日志（slog）
+    └── recovery/            # Panic 恢复
 ```
 
 **注意**：扩展中间件（CORS、JWT、限流等）现在在独立的 [ares-contrib](https://github.com/xushuhui/ares-contrib) 仓库中提供。
@@ -639,13 +616,12 @@ Ares 生态系统包含额外的工具和资源，帮助您构建生产就绪的
 
 Ares 扩展中间件集合，提供生产就绪的中间件：
 
-- **Request ID** - 使用 UUID 生成的唯一请求追踪
+- **Request ID** - 基于标准库 `crypto/rand` 生成 UUID v4 的请求追踪
 - **Secure Headers** - 安全头（CSP、HSTS、X-Frame-Options 等）
 - **CORS** - 跨域资源共享，可配置选项
 - **JWT** - 基于令牌的身份认证，支持自定义声明
 - **Rate Limiter** - 基于 IP/密钥的令牌桶限流
 - **GZIP** - 响应压缩，智能排除已压缩文件
-- **Body Limit** - 请求体大小限制，防止 DoS 攻击
 
 **安装：**
 ```bash
@@ -675,17 +651,15 @@ api := app.Group("/api", jwt.New([]byte("secret-key")))
 
 - **Clean Architecture** - 4 层架构（Server → Handler → Biz → Data）
 - **类型安全的 SQL** - 使用 sqlc 实现编译时安全的数据库查询
-- **Redis 缓存** - 集成缓存层提升性能
-- **配置管理** - 基于 YAML 的配置
+- **配置管理** - 基于标准库 JSON 的配置（`config/config.json`）
 - **CRUD 示例** - 完整的用户管理示例（MySQL）
-- **Docker 支持** - 容器化开发环境
+- **Docker 支持** - 容器化 MySQL 开发环境
 
 **特性：**
 - ✅ Clean Architecture 模式（受 go-kratos 启发）
 - ✅ 符合 HTTP 语义的 RESTful API
 - ✅ 数据库集成（MySQL + sqlc）
-- ✅ Redis 缓存层
-- ✅ OpenAPI/Swagger 文档
+- ✅ OpenAPI 3.0 JSON 文档（通过 `aresctl openapi` 生成 `openapi.json`）
 - ✅ 生产就绪的错误处理和日志
 
 **快速开始：**
@@ -700,12 +674,12 @@ go run main.go
 
 ### 🛠️ [Aresctl](https://github.com/xushuhui/aresctl)
 
-Ares 框架的命令行开发工具：
+Ares 框架的零第三方依赖命令行开发工具（纯 Go 标准库实现）：
 
-- **OpenAPI 生成** - 自动从 Go 代码生成 OpenAPI 3.0 规范
-- **代码分析** - 解析路由定义和 API 结构
-- **约定优于配置** - 与 ares-layout 项目结构无缝配合
-- **快速轻量** - 最小依赖，快速执行
+- **项目脚手架** - 基于 `ares-layout` 快速创建新项目（`aresctl new`）
+- **代码生成** - 生成 Handler 和 CRUD 模板代码（`aresctl generate`）
+- **OpenAPI JSON 生成** - 从路由定义和 API 结构体生成 `openapi.json`（`aresctl openapi`）
+- **快速轻量** - 零第三方依赖
 
 **安装：**
 ```bash
@@ -714,7 +688,13 @@ go install github.com/xushuhui/aresctl@latest
 
 **使用：**
 ```bash
-# 生成 OpenAPI 文档
+# 创建新项目
+aresctl new myproject
+
+# 生成 Handler 或 CRUD 模板
+aresctl generate crud product
+
+# 生成 OpenAPI 3.0 JSON 文档（openapi.json）
 aresctl openapi
 
 # 查看帮助
@@ -722,18 +702,16 @@ aresctl --help
 ```
 
 **特性：**
-- ✅ 自动生成 OpenAPI 3.0 规范
-- ✅ 路由和处理器分析
-- ✅ 请求/响应 schema 提取
-- ✅ 基于标签的端点分组
-- 🚧 项目脚手架（即将推出）
-- 🚧 代码生成（即将推出）
+- ✅ 基于 `ares-layout` 的项目脚手架
+- ✅ Handler 和 CRUD 代码生成
+- ✅ 自动生成 OpenAPI 3.0 JSON 规范（`openapi.json`）
+- ✅ 路由、处理器、Schema 与标签分析
 
 [→ 查看仓库](https://github.com/xushuhui/aresctl#readme)
 
 ### 其他资源
 
-- **示例**：查看 [examples/](examples/) 目录获取使用示例
+- **示例**：查看 [ares-contrib](https://github.com/xushuhui/ares-contrib) 中的 `examples/basic` 与 [ares-layout](https://github.com/xushuhui/ares-layout)
 - **文档**：访问 [Wiki](https://github.com/xushuhui/ares/wiki) 获取详细文档
 - **问题反馈**：在 [GitHub Issues](https://github.com/xushuhui/ares/issues) 上报告错误或请求功能
 
