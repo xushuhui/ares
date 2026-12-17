@@ -66,6 +66,12 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 
 			defer func() {
 				if err := recover(); err != nil {
+					// net/http uses ErrAbortHandler as a sentinel to abort the response
+					// without logging a stack trace; middleware must re-panic it.
+					if err == http.ErrAbortHandler {
+						panic(err)
+					}
+
 					// Build log fields
 					fields := make([]any, 0, 6)
 					fields = append(fields, "error", err, "path", r.URL.Path, "method", r.Method)

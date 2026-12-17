@@ -3,6 +3,7 @@ package recovery
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -175,7 +176,7 @@ func TestRecoveryDifferentPanicTypes(t *testing.T) {
 		name      string
 		panicVal  any
 		expectLog string
-	}{"Error panic", http.ErrAbortHandler, "http: Handler"}
+	}{"Error panic", errors.New("error panic"), "error panic"}
 	tests[2] = struct {
 		name      string
 		panicVal  any
@@ -278,4 +279,28 @@ func TestRecoveryContentType(t *testing.T) {
 	if contentType != "application/json" {
 		t.Errorf("Expected Content-Type application/json, got %s", contentType)
 	}
+}
+
+func TestRecoveryRepanicsErrAbortHandler(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	middleware := New(WithLogger(logger))
+
+	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+
+	defer func() {
+		rec := recover()
+		if rec != http.ErrAbortHandler {
+			t.Fatalf("Expected http.ErrAbortHandler to be re-panicked, got %v", rec)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("Expected no log output for ErrAbortHandler, got %s", buf.String())
+		}
+	}()
+
+	req := httptest.NewRequestWithContext(context.Background(), "GET", "/abort", nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
 }
