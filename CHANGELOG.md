@@ -1,3 +1,10 @@
+# v0.2.0
+
+- Requires Go 1.27.0 or newer.
+- Remove deprecated Context.FormValue. Use Request.ParseForm or Context.MultipartForm and handle parse errors explicitly.
+- Bind decodes via encoding/json/v2 with v1 defaults, keeping single JSON value and oversized body handling.
+- Remove obsolete refactoring docs and clean up tests.
+
 # v0.1.1
 
 - Recovery re-panics http.ErrAbortHandler per the net/http contract instead of swallowing it.
