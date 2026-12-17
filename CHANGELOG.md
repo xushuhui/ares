@@ -1,3 +1,8 @@
+# v0.1.1
+
+- Recovery re-panics http.ErrAbortHandler per the net/http contract instead of swallowing it.
+- Replace CLAUDE.md with AGENTS.md and remove obsolete test files.
+
 # v0.1.0
 
 Ares is a zero-dependency Go HTTP framework. Requires Go 1.24.5 or newer.
