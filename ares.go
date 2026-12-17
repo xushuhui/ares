@@ -180,12 +180,10 @@ func (a *Ares) wrapHandler(h Handler) http.HandlerFunc {
 				// details (DSNs, file paths, ...) that must not reach the client.
 				// Handlers that want a specific status/message use *errors.Error.
 				msg := "Internal Server Error"
-				var httpErr *aresErrors.Error
-				var tooLarge *http.MaxBytesError
-				if errors.As(err, &tooLarge) {
+				if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 					code = http.StatusRequestEntityTooLarge
 					msg = http.StatusText(code)
-				} else if errors.As(err, &httpErr) {
+				} else if httpErr, ok := errors.AsType[*aresErrors.Error](err); ok {
 					code = httpErr.Code
 					msg = httpErr.Message
 				}

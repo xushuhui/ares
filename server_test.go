@@ -7,9 +7,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -100,40 +101,85 @@ func TestNewHTTPServer(t *testing.T) {
 	}
 }
 
+// startedTestServer is a real TCP server started on an ephemeral port.
+type startedTestServer struct {
+	server   Server
+	addr     string
+	done     chan struct{}
+	startErr error
+}
+
+// startTestHTTPServer starts server on an ephemeral port and waits until it
+// accepts TCP connections. Cleanup stops the server and waits for Start to
+// return so listeners and goroutines do not leak.
+func startTestHTTPServer(t *testing.T, handler http.Handler) *startedTestServer {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("Failed to get free port:", err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+
+	server := NewHTTPServer(addr, handler, slog.New(slog.NewTextHandler(os.Stdout, nil)))
+	ts := &startedTestServer{server: server, addr: addr, done: make(chan struct{})}
+	go func() {
+		defer close(ts.done)
+		ts.startErr = server.Start(context.Background())
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Stop(ctx)
+		select {
+		case <-ts.done:
+		case <-time.After(5 * time.Second):
+			t.Error("server.Start did not return after Stop")
+		}
+	})
+
+	deadline := time.Now().Add(5 * time.Second)
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	for {
+		conn, err := dialer.DialContext(t.Context(), "tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+			break
+		}
+		select {
+		case <-ts.done:
+			t.Fatalf("server exited before accepting connections: %v", ts.startErr)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("server did not accept connections on %s: %v", addr, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return ts
+}
+
+// waitStart waits for Start to return and returns its error.
+func (ts *startedTestServer) waitStart(t *testing.T) error {
+	t.Helper()
+	select {
+	case <-ts.done:
+		return ts.startErr
+	case <-time.After(5 * time.Second):
+		t.Fatal("server.Start did not return")
+		return nil
+	}
+}
+
 func TestHTTPServerStartStop(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("test response"))
 	})
-
-	// Get a free port
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", ":0")
-	if err != nil {
-		t.Fatal("Failed to get free port:", err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-
-	addr := fmt.Sprintf(":%d", port)
-	server := NewHTTPServer(addr, handler, logger)
-
-	// Test server start and stop
-	var wg sync.WaitGroup
-	var startErr error
-
-	// Start server in goroutine
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		startErr = server.Start(context.Background())
-	}()
-
-	// Give server time to start
-	time.Sleep(100 * time.Millisecond)
+	ts := startTestHTTPServer(t, handler)
 
 	// Test that server is responding
-	getReq, err := http.NewRequestWithContext(context.Background(), "GET", fmt.Sprintf("http://localhost%s", addr), nil)
+	getReq, err := http.NewRequestWithContext(context.Background(), "GET", "http://"+ts.addr, nil)
 	if err != nil {
 		t.Fatalf("Failed to create request: %v", err)
 	}
@@ -151,15 +197,12 @@ func TestHTTPServerStartStop(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := server.Stop(ctx); err != nil {
+	if err := ts.server.Stop(ctx); err != nil {
 		t.Fatalf("Failed to stop server: %v", err)
 	}
 
-	// Wait for start goroutine to finish
-	wg.Wait()
-
 	// Check that start didn't return an error (server closed gracefully)
-	if startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {
+	if startErr := ts.waitStart(t); startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {
 		t.Errorf("Expected no error or ErrServerClosed, got: %v", startErr)
 	}
 }
@@ -183,133 +226,74 @@ func TestHTTPServerStopBeforeStart(t *testing.T) {
 }
 
 func TestHTTPServerGracefulShutdown(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
-	// Handler that takes time to respond
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(200 * time.Millisecond) // Simulate work
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("completed"))
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		entered := make(chan struct{})
+		ts := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(entered)
+			<-release
+			w.WriteHeader(http.StatusOK)
+		}))
+		client := ts.Client()
+		server := &httpServer{run: &serverRun{srv: ts.Config, done: make(chan struct{})}}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status %d", resp.StatusCode)
+			}
+		}()
+		<-entered
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		stopped := make(chan error, 1)
+		go func() { stopped <- server.Stop(ctx) }()
+		synctest.Wait()
+		select {
+		case err := <-stopped:
+			close(release)
+			t.Fatalf("stopped with an active request: %v", err)
+		default:
+		}
+		close(release)
+		if err := <-stopped; err != nil {
+			t.Fatal(err)
+		}
 	})
-
-	// Get a free port
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", ":0")
-	if err != nil {
-		t.Fatal("Failed to get free port:", err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-
-	addr := fmt.Sprintf(":%d", port)
-	server := NewHTTPServer(addr, handler, logger, WithShutdownTimeout(1*time.Second))
-
-	// Start server
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_ = server.Start(context.Background())
-	}()
-
-	// Give server time to start
-	time.Sleep(100 * time.Millisecond)
-
-	// Start a request that will take time
-	var reqWg sync.WaitGroup
-	var reqErr error
-	reqWg.Add(1)
-	go func() {
-		defer reqWg.Done()
-		getReq, err := http.NewRequestWithContext(context.Background(), "GET", fmt.Sprintf("http://localhost%s", addr), nil)
-		if err != nil {
-			reqErr = err
-			return
-		}
-		resp, err := http.DefaultClient.Do(getReq)
-		if err != nil {
-			reqErr = err
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode != http.StatusOK {
-			reqErr = fmt.Errorf("expected status 200, got %d", resp.StatusCode)
-		}
-	}()
-
-	// Give request time to start
-	time.Sleep(50 * time.Millisecond)
-
-	// Stop server - should wait for request to complete
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	stopStart := time.Now()
-	err = server.Stop(ctx)
-	stopDuration := time.Since(stopStart)
-
-	if err != nil {
-		t.Fatalf("Failed to stop server: %v", err)
-	}
-
-	// Should have taken at least 200ms to allow request to complete
-	if stopDuration < 150*time.Millisecond {
-		t.Errorf("Server stopped too quickly (%v), should have waited for in-flight request", stopDuration)
-	}
-
-	// Wait for request to complete
-	reqWg.Wait()
-	if reqErr != nil {
-		t.Errorf("Request should have completed successfully: %v", reqErr)
-	}
-
-	wg.Wait()
 }
 
 func TestHTTPServerMultipleStops(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-
-	// Get a free port
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", ":0")
-	if err != nil {
-		t.Fatal("Failed to get free port:", err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-
-	addr := fmt.Sprintf(":%d", port)
-	server := NewHTTPServer(addr, handler, logger)
-
-	// Start server
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_ = server.Start(context.Background())
-	}()
-
-	time.Sleep(100 * time.Millisecond) // Give server time to start
+	ts := startTestHTTPServer(t, handler)
 
 	// Stop server multiple times - should not error
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel1()
 
-	err1 := server.Stop(ctx1)
-	if err1 != nil {
-		t.Errorf("First stop failed: %v", err1)
+	if err := ts.server.Stop(ctx1); err != nil {
+		t.Errorf("First stop failed: %v", err)
 	}
 
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel2()
 
-	err2 := server.Stop(ctx2)
-	if err2 != nil {
-		t.Errorf("Second stop failed: %v", err2)
+	if err := ts.server.Stop(ctx2); err != nil {
+		t.Errorf("Second stop failed: %v", err)
 	}
 
-	wg.Wait()
+	if err := ts.waitStart(t); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		t.Errorf("Expected no error or ErrServerClosed, got: %v", err)
+	}
 }
 
 func TestHTTPServerInvalidAddress(t *testing.T) {
@@ -356,44 +340,24 @@ func TestHTTPServerPortInUse(t *testing.T) {
 }
 
 func TestHTTPServerContextCancel(t *testing.T) {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(1 * time.Second) // Long-running request
 		w.WriteHeader(http.StatusOK)
 	})
-
-	// Get a free port
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", ":0")
-	if err != nil {
-		t.Fatal("Failed to get free port:", err)
-	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	_ = listener.Close()
-
-	addr := fmt.Sprintf(":%d", port)
-	server := NewHTTPServer(addr, handler, logger)
-
-	// Start server
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		_ = server.Start(context.Background())
-	}()
-
-	time.Sleep(100 * time.Millisecond) // Give server time to start
+	ts := startTestHTTPServer(t, handler)
 
 	// Try to stop with a cancelled context - should still work but may timeout
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Cancel immediately
 
-	err = server.Stop(ctx)
+	err := ts.server.Stop(ctx)
 	// Should not fail even with cancelled context, but might timeout quickly
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Errorf("Unexpected error with cancelled context: %v", err)
 	}
 
-	wg.Wait()
+	if err := ts.waitStart(t); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
+		t.Errorf("Unexpected Start error with cancelled context: %v", err)
+	}
 }
 
 // Benchmark server creation

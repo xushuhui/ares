@@ -2,6 +2,7 @@ package ares
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -65,6 +66,26 @@ func TestBindCompleteBody(t *testing.T) {
 				t.Fatalf("got %d, want %d", w.Code, tc.status)
 			}
 		})
+	}
+}
+
+func TestBindCompatibility(t *testing.T) {
+	req := newTestReq("POST", "/", strings.NewReader(`{"name":"old","NAME":"new"}`))
+	ctx := NewContext(httptest.NewRecorder(), req, slog.Default())
+	defer ctx.release()
+	var dst struct{ Name string }
+	if err := ctx.Bind(&dst); err != nil || dst.Name != "new" {
+		t.Fatalf("name=%q err=%v", dst.Name, err)
+	}
+}
+
+func TestBindInvalidTarget(t *testing.T) {
+	ctx := NewContext(httptest.NewRecorder(), newTestReq("POST", "/", strings.NewReader("{}")), slog.Default())
+	defer ctx.release()
+	if err := ctx.Bind(nil); err == nil {
+		t.Fatal("expected an invalid target error")
+	} else if _, ok := errors.AsType[*json.InvalidUnmarshalError](err); !ok {
+		t.Fatalf("unexpected error %T: %v", err, err)
 	}
 }
 
