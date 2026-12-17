@@ -2,6 +2,7 @@ package ares
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -20,7 +21,7 @@ type httpServer struct {
 	logger  *slog.Logger
 	options ServerOptions
 	mu      sync.RWMutex
-	srv     *http.Server
+	run     *serverRun
 }
 
 // NewHTTPServer creates a new HTTP server instance
@@ -31,6 +32,9 @@ func NewHTTPServer(addr string, handler http.Handler, logger *slog.Logger, opts 
 // newHTTPServer builds a *httpServer from already-resolved options, so
 // callers that already have a ServerOptions (Run) don't re-parse opts.
 func newHTTPServer(addr string, handler http.Handler, logger *slog.Logger, options ServerOptions) *httpServer {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &httpServer{
 		addr:    addr,
 		handler: handler,
@@ -39,66 +43,75 @@ func newHTTPServer(addr string, handler http.Handler, logger *slog.Logger, optio
 	}
 }
 
-// Start starts the HTTP server and blocks until it is shut down, either by
-// an explicit Stop(ctx) call or by ctx being canceled (e.g. via Run()'s
-// signal handling), in which case Start itself runs the graceful shutdown
-// using options.ShutdownTimeout as the deadline.
-func (s *httpServer) Start(ctx context.Context) error {
-	srv := &http.Server{
-		Addr:         s.addr,
-		Handler:      s.handler,
-		ReadTimeout:  s.options.ReadTimeout,
-		WriteTimeout: s.options.WriteTimeout,
-		IdleTimeout:  s.options.IdleTimeout,
-	}
-	s.mu.Lock()
-	s.srv = srv
-	s.mu.Unlock()
-
-	s.logger.Info("starting http server", "addr", s.addr)
-
-	// Watch ctx for cancellation and trigger graceful shutdown via Stop, so
-	// there is a single shutdown implementation. stopWatch lets the watcher
-	// exit promptly when the server stops for any other reason (explicit
-	// Stop call, listen error), avoiding a goroutine leak when ctx never
-	// cancels (e.g. tests passing context.Background()).
-	stopWatch := make(chan struct{})
-	defer close(stopWatch)
-	go func() {
-		select {
-		case <-ctx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), s.options.ShutdownTimeout)
-			defer cancel()
-			_ = s.Stop(shutdownCtx)
-		case <-stopWatch:
-		}
-	}()
-
-	// Start server (this blocks until server is shut down)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		s.logger.Error("http server error", "error", err)
-		return err
-	}
-
-	return nil
+// A run owns its listener and shutdown result. A late cancellation from a
+// previous run must never shut down a restarted server.
+type serverRun struct {
+	srv  *http.Server
+	once sync.Once
+	done chan struct{}
+	err  error
 }
 
-// Stop gracefully stops the HTTP server
-func (s *httpServer) Stop(ctx context.Context) error {
-	s.mu.RLock()
-	srv := s.srv
-	s.mu.RUnlock()
-	if srv == nil {
-		return nil
-	}
+func (run *serverRun) stop(ctx context.Context) error {
+	run.once.Do(func() {
+		defer close(run.done)
+		run.err = run.srv.Shutdown(ctx)
+		if run.err != nil {
+			// Shutdown leaves active connections open when its deadline expires.
+			_ = run.srv.Close()
+		}
+	})
+	return run.err
+}
 
-	s.logger.Info("stopping http server...")
-
-	if err := srv.Shutdown(ctx); err != nil {
-		s.logger.Error("http server forced to shutdown", "error", err)
+// Start waits for both the listener and in-flight requests to finish.
+func (s *httpServer) Start(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	run := &serverRun{done: make(chan struct{}), srv: &http.Server{
+		Addr:              s.addr,
+		Handler:           s.handler,
+		ReadTimeout:       s.options.ReadTimeout,
+		ReadHeaderTimeout: s.options.ReadHeaderTimeout,
+		MaxHeaderBytes:    s.options.MaxHeaderBytes,
+		ErrorLog:          slog.NewLogLogger(s.logger.Handler(), slog.LevelError),
+		WriteTimeout:      s.options.WriteTimeout,
+		IdleTimeout:       s.options.IdleTimeout,
+	}}
+	s.mu.Lock()
+	if s.run != nil {
+		s.mu.Unlock()
+		return errors.New("ares: server already running")
+	}
+	s.run = run
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.run = nil
+		s.mu.Unlock()
+	}()
+	stopWatch := context.AfterFunc(ctx, func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), s.options.ShutdownTimeout)
+		defer cancel()
+		_ = run.stop(shutdownCtx)
+	})
+	defer stopWatch()
+	s.logger.Info("starting http server", "addr", s.addr)
+	if err := run.srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	<-run.done
+	return run.err
+}
 
-	s.logger.Info("http server stopped")
-	return nil
+// Stop gracefully stops the current run. The first stop sets the deadline.
+func (s *httpServer) Stop(ctx context.Context) error {
+	s.mu.RLock()
+	run := s.run
+	s.mu.RUnlock()
+	if run == nil {
+		return nil
+	}
+	return run.stop(ctx)
 }

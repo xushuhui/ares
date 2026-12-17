@@ -1,16 +1,14 @@
 package logger
 
 import (
-	"bufio"
 	"context"
-	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"time"
 
 	"github.com/xushuhui/ares/internal/contextkeys"
+	"github.com/xushuhui/ares/internal/responsewriter"
 )
 
 // Option is logger option.
@@ -50,50 +48,6 @@ func WithCustomFields(f func(*http.Request, int, time.Duration) []any) Option {
 	}
 }
 
-// responseWriter wraps http.ResponseWriter to capture status code and bytes written
-type responseWriter struct {
-	http.ResponseWriter
-	statusCode   int
-	bytesWritten int64
-}
-
-func (rw *responseWriter) WriteHeader(code int) {
-	rw.statusCode = code
-	rw.ResponseWriter.WriteHeader(code)
-}
-
-func (rw *responseWriter) Write(b []byte) (int, error) {
-	n, err := rw.ResponseWriter.Write(b)
-	rw.bytesWritten += int64(n)
-	return n, err
-}
-
-func (rw *responseWriter) Flush() {
-	if flusher, ok := rw.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
-	}
-}
-
-func (rw *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	hijacker, ok := rw.ResponseWriter.(http.Hijacker)
-	if !ok {
-		return nil, nil, http.ErrNotSupported
-	}
-	return hijacker.Hijack()
-}
-
-func (rw *responseWriter) ReadFrom(r io.Reader) (int64, error) {
-	readerFrom, ok := rw.ResponseWriter.(io.ReaderFrom)
-	if ok {
-		return readerFrom.ReadFrom(r)
-	}
-	return io.Copy(rw.ResponseWriter, r)
-}
-
-func (rw *responseWriter) Unwrap() http.ResponseWriter {
-	return rw.ResponseWriter
-}
-
 // New returns a middleware that logs HTTP requests using slog
 func New(opts ...Option) func(http.Handler) http.Handler {
 	o := &options{}
@@ -131,10 +85,7 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 			r = r.WithContext(context.WithValue(r.Context(), contextkeys.HandlerError, box))
 
 			// Wrap response writer to capture status code
-			rw := &responseWriter{
-				ResponseWriter: w,
-				statusCode:     http.StatusOK,
-			}
+			rw := responsewriter.Wrap(w)
 			// Process request
 			next.ServeHTTP(rw, r)
 
@@ -142,14 +93,14 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 			duration := time.Since(start)
 
 			// Build log fields
-			fields := make([]any, 0, 10)
+			fields := make([]any, 0, 14)
 			fields = append(
 				fields,
 				"method", r.Method,
 				"path", r.URL.Path,
-				"status", rw.statusCode,
+				"status", rw.Status(),
 				"duration", duration.String(),
-				"bytes", rw.bytesWritten,
+				"bytes", rw.Bytes(),
 				"ip", r.RemoteAddr,
 			)
 
@@ -160,7 +111,7 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 
 			// Add custom fields if provided
 			if o.customFields != nil {
-				customFields := o.customFields(r, rw.statusCode, duration)
+				customFields := o.customFields(r, rw.Status(), duration)
 				fields = append(fields, customFields...)
 			}
 

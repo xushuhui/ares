@@ -1,20 +1,21 @@
 package ares
 
 import (
-	"bufio"
+	"cmp"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"mime"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 
-	"github.com/go-chi/chi/v5"
+	aresErrors "github.com/xushuhui/ares/errors"
+	"github.com/xushuhui/ares/internal/responsewriter"
 )
 
 // contextPool is a sync.Pool for Context objects
@@ -28,76 +29,30 @@ var contextPool = sync.Pool{
 // to the pool, so huge transient maps do not stay pinned across requests.
 const maxPooledStoreEntries = 16
 
-// defaultMaxBodyBytes is the default limit for Bind() request body reads.
-const defaultMaxBodyBytes int64 = 4 << 20 // 4MB
-
-// defaultMaxMultipartMemory is the default memory limit for multipart form parsing.
-const defaultMaxMultipartMemory int64 = 32 << 20 // 32MB
-
-// trackingWriter wraps the underlying http.ResponseWriter so writes are
-// tracked in exactly one place, whether they arrive through Context's own
-// helpers (JSON, String, Redirect, File, Stream) or through a writer
-// obtained via Context.Unwrap(). This is the single source of truth for
-// "has a response already been written", which wrapHandler consults to
-// decide whether it may still send its own error response.
-type trackingWriter struct {
-	http.ResponseWriter
-	written bool
-}
-
-func (w *trackingWriter) WriteHeader(code int) {
-	if !w.written {
-		w.written = true
-		w.ResponseWriter.WriteHeader(code)
-	}
-}
-
-func (w *trackingWriter) Write(b []byte) (int, error) {
-	w.written = true
-	return w.ResponseWriter.Write(b)
-}
-
-// Flush and Hijack delegate through http.ResponseController so capabilities
-// of the real underlying writer (including ones reachable only via a further
-// Unwrap chain) are not lost just because this tracking layer sits in front
-// of it.
-func (w *trackingWriter) Flush() {
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
-}
-
-func (w *trackingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	return http.NewResponseController(w.ResponseWriter).Hijack()
-}
-
-func (w *trackingWriter) ReadFrom(r io.Reader) (int64, error) {
-	w.written = true
-	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
-		return rf.ReadFrom(r)
-	}
-	return io.Copy(w.ResponseWriter, r)
-}
-
-func (w *trackingWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
-}
-
 // Context wraps http.ResponseWriter and http.Request with additional helper methods
 type Context struct {
-	http.ResponseWriter // always a *trackingWriter; see NewContext
-	Request             *http.Request
-	logger              *slog.Logger
-	store               map[string]any // Key-value storage for passing data between middleware
+	limits requestLimits
+	http.ResponseWriter
+	Request *http.Request
+	logger  *slog.Logger
+	store   map[string]any // Key-value storage for passing data between middleware
 }
 
 // NewContext creates a new Context instance from the pool
 func NewContext(w http.ResponseWriter, r *http.Request, logger *slog.Logger) *Context {
+	limits := defaultLimits()
+	if isMultipart(r) {
+		r.Body = http.MaxBytesReader(w, r.Body, limits.upload)
+	}
+	return newContext(w, r, logger, limits)
+}
+
+func newContext(w http.ResponseWriter, r *http.Request, logger *slog.Logger, limits requestLimits) *Context {
 	ctx := contextPool.Get().(*Context)
-	ctx.ResponseWriter = &trackingWriter{ResponseWriter: w}
+	ctx.limits = limits
+	ctx.ResponseWriter = responsewriter.Wrap(w)
 	ctx.Request = r
 	ctx.logger = logger
-	if ctx.store == nil {
-		ctx.store = make(map[string]any)
-	}
 	return ctx
 }
 
@@ -109,9 +64,7 @@ func (c *Context) release() {
 	if len(c.store) > maxPooledStoreEntries {
 		c.store = nil
 	} else {
-		for k := range c.store {
-			delete(c.store, k)
-		}
+		clear(c.store)
 	}
 	contextPool.Put(c)
 }
@@ -119,27 +72,49 @@ func (c *Context) release() {
 // isWritten reports whether a response has already been written, whether via
 // Context's own helpers or a writer obtained through Unwrap().
 func (c *Context) isWritten() bool {
-	tw, _ := c.ResponseWriter.(*trackingWriter)
-	return tw != nil && tw.written
+	tw, _ := c.ResponseWriter.(*responsewriter.Writer)
+	return tw != nil && tw.Written()
 }
 
 // JSON sends a JSON response with the given status code
 func (c *Context) JSON(code int, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
 	c.Header().Set("Content-Type", "application/json")
 	c.WriteHeader(code)
-	return json.NewEncoder(c).Encode(v)
+	_, err = c.Write(append(data, '\n'))
+	return err
 }
 
 // Bind decodes the request body into the provided value (JSON only).
-// Bodies exceeding defaultMaxBodyBytes are rejected with an error.
+// Exactly one JSON value and optional whitespace must fit the configured limit.
 func (c *Context) Bind(v any) error {
-	r := http.MaxBytesReader(c.ResponseWriter, c.Request.Body, defaultMaxBodyBytes)
-	return json.NewDecoder(r).Decode(v)
+	r := http.MaxBytesReader(c.ResponseWriter, c.Request.Body, c.limits.body)
+	dec := json.NewDecoder(r)
+	err := dec.Decode(v)
+	if err == nil {
+		// Only whitespace is valid after the first JSON value.
+		err = dec.Decode(new(json.RawMessage))
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+	}
+	var tooLarge *http.MaxBytesError
+	var invalidTarget *json.InvalidUnmarshalError
+	if errors.As(err, &tooLarge) || errors.As(err, &invalidTarget) {
+		return err
+	}
+	return aresErrors.BadRequest("invalid JSON body")
 }
 
-// Param returns the URL parameter from chi router
+// Param returns the URL parameter from the matched route
 func (c *Context) Param(key string) string {
-	return chi.URLParam(c.Request, key)
+	if key == "*" {
+		key = wildcardName
+	}
+	return c.Request.PathValue(key)
 }
 
 // Query returns the query parameter from the URL
@@ -149,19 +124,12 @@ func (c *Context) Query(key string) string {
 
 // QueryDefault returns the query parameter or default value if not present
 func (c *Context) QueryDefault(key string, defaultValue string) string {
-	if val := c.Request.URL.Query().Get(key); val != "" {
-		return val
-	}
-	return defaultValue
+	return cmp.Or(c.Query(key), defaultValue)
 }
 
 // QueryInt returns the query parameter as int with default value
 func (c *Context) QueryInt(key string, defaultValue int) int {
-	val := c.Request.URL.Query().Get(key)
-	if val == "" {
-		return defaultValue
-	}
-	if i, err := strconv.Atoi(val); err == nil {
+	if i, err := strconv.Atoi(c.Query(key)); err == nil {
 		return i
 	}
 	return defaultValue
@@ -169,11 +137,7 @@ func (c *Context) QueryInt(key string, defaultValue int) int {
 
 // QueryBool returns the query parameter as bool with default value
 func (c *Context) QueryBool(key string, defaultValue bool) bool {
-	val := c.Request.URL.Query().Get(key)
-	if val == "" {
-		return defaultValue
-	}
-	if b, err := strconv.ParseBool(val); err == nil {
+	if b, err := strconv.ParseBool(c.Query(key)); err == nil {
 		return b
 	}
 	return defaultValue
@@ -181,18 +145,22 @@ func (c *Context) QueryBool(key string, defaultValue bool) bool {
 
 // QueryFloat returns the query parameter as float64 with default value
 func (c *Context) QueryFloat(key string, defaultValue float64) float64 {
-	val := c.Request.URL.Query().Get(key)
-	if val == "" {
-		return defaultValue
-	}
-	if f, err := strconv.ParseFloat(val, 64); err == nil {
+	if f, err := strconv.ParseFloat(c.Query(key), 64); err == nil {
 		return f
 	}
 	return defaultValue
 }
 
-// FormValue returns the form value for the given key
+// FormValue returns the form value for the given key.
+//
+// Deprecated: use Request.ParseForm with Request.PostForm.Get or MultipartForm
+// so callers can distinguish parse failures from missing values.
 func (c *Context) FormValue(key string) string {
+	if isMultipart(c.Request) {
+		if _, err := c.MultipartForm(); err != nil {
+			return ""
+		}
+	}
 	return c.Request.FormValue(key)
 }
 
@@ -285,10 +253,8 @@ func (c *Context) Stream(contentType string, reader io.Reader) error {
 
 // FormFile returns the first file for the provided form key
 func (c *Context) FormFile(name string) (*multipart.FileHeader, error) {
-	if c.Request.MultipartForm == nil {
-		if err := c.Request.ParseMultipartForm(defaultMaxMultipartMemory); err != nil {
-			return nil, err
-		}
+	if _, err := c.MultipartForm(); err != nil {
+		return nil, err
 	}
 	file, header, err := c.Request.FormFile(name)
 	if err != nil {
@@ -320,14 +286,23 @@ func (c *Context) SaveUploadedFile(file *multipart.FileHeader, dst string) error
 
 // MultipartForm returns the parsed multipart form, including file uploads
 func (c *Context) MultipartForm() (*multipart.Form, error) {
-	if err := c.Request.ParseMultipartForm(defaultMaxMultipartMemory); err != nil {
-		return nil, err
+	if c.Request.MultipartForm == nil {
+		if err := c.Request.ParseMultipartForm(c.limits.memory); err != nil {
+			return nil, err
+		}
+		// Count trailing bytes after the final boundary for chunked uploads too.
+		if _, err := io.Copy(io.Discard, c.Request.Body); err != nil {
+			return nil, err
+		}
 	}
 	return c.Request.MultipartForm, nil
 }
 
 // Set stores a key-value pair in the context
 func (c *Context) Set(key string, value any) {
+	if c.store == nil {
+		c.store = make(map[string]any)
+	}
 	c.store[key] = value
 }
 
@@ -350,32 +325,20 @@ func (c *Context) MustGet(key string) any {
 
 // GetString retrieves a string value from the context
 func (c *Context) GetString(key string) string {
-	if value, ok := c.store[key]; ok {
-		if str, ok := value.(string); ok {
-			return str
-		}
-	}
-	return ""
+	value, _ := c.store[key].(string)
+	return value
 }
 
 // GetInt retrieves an int value from the context
 func (c *Context) GetInt(key string) int {
-	if value, ok := c.store[key]; ok {
-		if i, ok := value.(int); ok {
-			return i
-		}
-	}
-	return 0
+	value, _ := c.store[key].(int)
+	return value
 }
 
 // GetBool retrieves a bool value from the context
 func (c *Context) GetBool(key string) bool {
-	if value, ok := c.store[key]; ok {
-		if b, ok := value.(bool); ok {
-			return b
-		}
-	}
-	return false
+	value, _ := c.store[key].(bool)
+	return value
 }
 
 // Flush sends any buffered content to the client

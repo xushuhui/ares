@@ -2,14 +2,14 @@
 
 [中文文档](README.zh.md)
 
-A lightweight, high-performance Go web framework built on top of [chi](https://github.com/go-chi/chi).
+A lightweight, zero-dependency Go web framework built on `net/http`.
 
 ## Features
 
-- **Lightweight**: Only 1 external dependency (chi)
+- **Lightweight**: Go 1.24.5 or later, standard library only
 - **Standard Library First**: Uses Go's standard library (slog, encoding/json)
 - **Simple API**: Clean and intuitive handler signature
-- **High Performance**: Built on chi's fast router
+- **Routing**: HTTP method matching and named parameters with `http.ServeMux`
 - **Graceful Shutdown**: Built-in support for graceful server shutdown
 - **Middleware**: Logger, Recovery, and CORS middleware included
 - **Rich Ecosystem**: Extended middleware and application templates available
@@ -113,7 +113,7 @@ func MyHandler(ctx *ares.Context) error {
 
 **Error Handling**: If a handler returns an error:
 - The error is automatically logged with request details
-- If no response has been sent yet, a 500 error response is returned
+- Before response commit, invalid JSON from Bind maps to 400, body limit errors to 413 and other ordinary errors to a generic 500.
 - This allows for clean error propagation without manual error handling in each handler
 
 **Query Parameter Examples**:
@@ -131,8 +131,10 @@ func Search(ctx *ares.Context) error {
 
 // Form data
 func Login(ctx *ares.Context) error {
-    username := ctx.FormValue("username")
-    password := ctx.FormValue("password")
+    if err := ctx.Request.ParseForm(); err != nil {
+        return errors.BadRequest("invalid form")
+    }
+    return authenticate(ctx.Request.PostForm.Get("username"), ctx.Request.PostForm.Get("password"))
 }
 
 // File upload
@@ -154,7 +156,7 @@ func Upload(ctx *ares.Context) error {
 - `ctx.QueryInt(key string, default int)` - Get query as int
 - `ctx.QueryBool(key string, default bool)` - Get query as bool
 - `ctx.QueryFloat(key string, default float64)` - Get query as float64
-- `ctx.FormValue(key string)` - Get form value
+- `ctx.FormValue(key)` is deprecated. Check errors from `Request.ParseForm` or `ctx.MultipartForm()` instead.
 - `ctx.Bind(v any)` - Decode JSON request body
 - `ctx.Cookie(name string)` - Get cookie
 - `ctx.GetHeader(key string)` - Get request header
@@ -195,9 +197,8 @@ app.DELETE("/users/{id}", DeleteUser)
 app.PATCH("/users/{id}", PatchUser)
 
 // URL parameters
-app.GET("/users/{id}", func(ctx *ares.Context) {
-    id := ctx.Param("id")
-    // ...
+app.GET("/profiles/{id}", func(ctx *ares.Context) error {
+    return ctx.String(http.StatusOK, ctx.Param("id"))
 })
 
 // Route groups with middleware
@@ -210,16 +211,17 @@ api.POST("/users", CreateUser)
 v1 := api.Group("/v1")
 v1.GET("/status", GetStatus)
 
-// Route groups (using chi.Router directly)
-app.Route("/api/v1", func(r chi.Router) {
-    r.Get("/status", statusHandler)
-    r.Get("/health", healthHandler)
-})
+// Standard library handlers
+app.MethodFunc(http.MethodGet, "/health", healthHandler)
 
 // Static files
 app.Static("/static", "./public")        // Serve directory
 app.StaticFile("/favicon.ico", "./favicon.ico")  // Serve single file
 ```
+
+Register global middleware before the first route. Paths ending in `/` match exactly. Use `/files/{path...}` for a subtree or `/files/*` with `ctx.Param("*")`. GET also serves HEAD unless an explicit HEAD route exists. ServeMux canonicalizes paths and panics on conflicting patterns.
+
+Migrating from Chi? Replace promoted methods such as `Get` and `Route` with `MethodFunc` and `Group`. Use `Method` for an http.Handler, or `Handle` for all methods. Validate regex constraints in middleware. The embedded mux and Chi-specific APIs are no longer exposed.
 
 #### Route Groups
 
@@ -413,6 +415,8 @@ app.Run(":8080",
 ```
 
 **Available options**:
+- `WithReadHeaderTimeout(duration)` sets the header deadline (5 seconds by default).
+- `WithMaxHeaderBytes(n)` sets the header limit (1 MiB by default).
 - `WithReadTimeout(duration)` - Maximum duration for reading the entire request (default: 30s)
 - `WithWriteTimeout(duration)` - Maximum duration before timing out writes of the response (default: 30s)
 - `WithIdleTimeout(duration)` - Maximum amount of time to wait for the next request (default: 60s)
@@ -452,25 +456,19 @@ appWithDefaultMW.Use(
 
 **Available options**:
 - `WithLogger(logger)` - Set custom slog logger
+- `WithMaxBodyBytes(n)` limits a single JSON body read by Bind to 4 MiB by default.
+- `WithMaxUploadBytes(n)` limits multipart/form-data requests to 64 MiB by default, including fields and boundaries.
+- `WithMultipartMemory(n)` sets the memory threshold for file data before spilling to disk, default 32 MiB.
 
 **Factory Methods**:
 - `ares.New(opts...)` - Create a new Ares instance without middleware
-- `ares.Default()` - Create a new Ares instance with default middleware (logger + recovery)
+- `ares.Default(opts...)` - Create a new Ares instance with default middleware (logger + recovery)
 
 The `Default()` method automatically adds:
 - **Logger middleware**: Logs all HTTP requests with method, path, status, duration, and IP
 - **Recovery middleware**: Recovers from panics and returns a 500 error response
 
-If you need to customize the logger for a Default instance, create with `New()` and add middleware manually:
-
-```go
-customLogger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-    Level: slog.LevelInfo,
-}))
-app := ares.New(ares.WithLogger(customLogger))
-app.Use(logger.New(logger.WithLogger(app.Logger())))
-app.Use(recovery.New(recovery.WithLogger(app.Logger())))
-```
+Use `ares.Default(ares.WithLogger(log))` to share a single slog logger across handlers, access logs and panic recovery.
 
 ### Custom Logger
 
@@ -610,24 +608,19 @@ Ares is designed for high performance:
 **Optimizations**:
 - **Context Pool**: Uses `sync.Pool` to reuse Context objects, reducing GC pressure
 - **Zero Reflection**: Query parameter helpers use direct type conversion, no reflection overhead
-- **Efficient Router**: Built on chi's radix tree router with O(log n) lookup
+- **Middleware**: Global and group chains are built once and reused across requests.
 - **Minimal Allocations**: Careful memory management throughout
 
-**Benchmarks** (approximate):
-- Simple JSON response: ~65,000 req/s
-- With query parsing: ~60,000 req/s
-- With JSON binding: ~50,000 req/s
-
-Performance is comparable to Gin while maintaining standard library compatibility.
+Run `go test -run '^$' -bench '^BenchmarkRouteParam$' -benchmem .` to measure route matching and parameter access on your machine.
 
 ## Comparison with Other Frameworks
 
 | Feature | Ares | Gin | Echo |
 |---------|------|-----|------|
-| Dependencies | 1 | Many | Many |
+| Dependencies | 0 | Many | Many |
 | Standard Library | ✓ | ✗ | ✗ |
 | Logger | slog | custom | custom |
-| Router | chi | custom | custom |
+| Router | net/http | custom | custom |
 | Learning Curve | Low | Low | Low |
 
 ## License

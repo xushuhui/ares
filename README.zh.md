@@ -2,14 +2,14 @@
 
 [English](README.md)
 
-一个基于 [chi](https://github.com/go-chi/chi) 构建的轻量级、高性能 Go Web 框架。
+基于 `net/http` 的轻量级 Go Web 框架，无第三方依赖。
 
 ## 特性
 
-- **轻量级**：仅有 1 个外部依赖（chi）
+- **轻量级**：仅需 Go 1.24.5 或更高版本的标准库
 - **标准库优先**：使用 Go 标准库（slog、encoding/json）
 - **简洁的 API**：清晰直观的处理器签名
-- **高性能**：基于 chi 的快速路由器构建
+- **路由**：使用 `http.ServeMux` 匹配 HTTP 方法和路径参数
 - **优雅关闭**：内置优雅关闭服务器支持
 - **中间件**：包含日志、恢复和 CORS 中间件
 - **丰富的生态系统**：提供扩展中间件和应用模板
@@ -113,7 +113,7 @@ func MyHandler(ctx *ares.Context) error {
 
 **错误处理**：如果处理器返回错误：
 - 错误会自动记录请求详情
-- 如果响应尚未发送，将返回 500 错误响应
+- 尚未提交响应时，Bind 的非法 JSON 返回 400，超过读取上限返回 413，其他普通错误返回通用 500。
 - 这允许清晰的错误传播，无需在每个处理器中手动处理错误
 
 **查询参数示例**：
@@ -131,8 +131,10 @@ func Search(ctx *ares.Context) error {
 
 // 表单数据
 func Login(ctx *ares.Context) error {
-    username := ctx.FormValue("username")
-    password := ctx.FormValue("password")
+    if err := ctx.Request.ParseForm(); err != nil {
+        return errors.BadRequest("invalid form")
+    }
+    return authenticate(ctx.Request.PostForm.Get("username"), ctx.Request.PostForm.Get("password"))
 }
 
 // 文件上传
@@ -154,7 +156,7 @@ func Upload(ctx *ares.Context) error {
 - `ctx.QueryInt(key string, default int)` - 获取查询参数为 int 类型
 - `ctx.QueryBool(key string, default bool)` - 获取查询参数为 bool 类型
 - `ctx.QueryFloat(key string, default float64)` - 获取查询参数为 float64 类型
-- `ctx.FormValue(key string)` - 获取表单值
+- `ctx.FormValue(key)` 已弃用。建议显式调用 `Request.ParseForm` 或 `ctx.MultipartForm()` 并检查错误。
 - `ctx.Bind(v any)` - 解码 JSON 请求体
 - `ctx.Cookie(name string)` - 获取 cookie
 - `ctx.GetHeader(key string)` - 获取请求头
@@ -195,9 +197,8 @@ app.DELETE("/users/{id}", DeleteUser)
 app.PATCH("/users/{id}", PatchUser)
 
 // URL 参数
-app.GET("/users/{id}", func(ctx *ares.Context) {
-    id := ctx.Param("id")
-    // ...
+app.GET("/profiles/{id}", func(ctx *ares.Context) error {
+    return ctx.String(http.StatusOK, ctx.Param("id"))
 })
 
 // 路由组（带中间件）
@@ -210,16 +211,17 @@ api.POST("/users", CreateUser)
 v1 := api.Group("/v1")
 v1.GET("/status", GetStatus)
 
-// 路由组（使用 chi.Router）
-app.Route("/api/v1", func(r chi.Router) {
-    r.Get("/status", statusHandler)
-    r.Get("/health", healthHandler)
-})
+// 标准库处理器
+app.MethodFunc(http.MethodGet, "/health", healthHandler)
 
 // 静态文件
 app.Static("/static", "./public")        // 提供目录服务
 app.StaticFile("/favicon.ico", "./favicon.ico")  // 提供单个文件
 ```
+
+全局中间件须在首条路由之前注册。以 `/` 结尾的路径精确匹配。多段路径可用 `/files/{path...}`，也支持 `/files/*` 配合 `ctx.Param("*")`。未显式注册 HEAD 时由 GET 处理。路径规范化遵循 ServeMux，冲突模式在注册时触发 panic。
+
+从 Chi 迁移时，将原来的 `Get` 和 `Route` 调用改为 `MethodFunc` 和 `Group`。用 `Method` 注册指定方法的 http.Handler，用 `Handle` 匹配所有方法。正则约束移到中间件。框架不再暴露嵌入的路由器及 Chi 专属 API。
 
 #### 路由组
 
@@ -413,6 +415,8 @@ app.Run(":8080",
 ```
 
 **可用选项**：
+- `WithReadHeaderTimeout(duration)` 请求头读取期限默认 5 秒。
+- `WithMaxHeaderBytes(n)` 默认使用标准库的 1 MiB 请求头限制。
 - `WithReadTimeout(duration)` - 读取整个请求的最大持续时间（默认：30s）
 - `WithWriteTimeout(duration)` - 写入响应超时前的最大持续时间（默认：30s）
 - `WithIdleTimeout(duration)` - 等待下一个请求的最大时间（默认：60s）
@@ -452,25 +456,19 @@ appWithDefaultMW.Use(
 
 **可用选项**：
 - `WithLogger(logger)` - 设置自定义 slog 日志
+- `WithMaxBodyBytes(n)` 限制 Bind 读取的单个 JSON 请求体，默认 4 MiB。
+- `WithMaxUploadBytes(n)` 限制 multipart/form-data 请求总量，默认 64 MiB，包含表单字段和分隔符。
+- `WithMultipartMemory(n)` 设置文件内容转存临时文件的内存阈值，默认 32 MiB。
 
 **工厂方法**：
 - `ares.New(opts...)` - 创建不带中间件的新 Ares 实例
-- `ares.Default()` - 创建带默认中间件（logger + recovery）的新 Ares 实例
+- `ares.Default(opts...)` - 创建带默认中间件（logger + recovery）的新 Ares 实例
 
 `Default()` 方法自动添加：
 - **Logger 中间件**：记录所有 HTTP 请求的方法、路径、状态、持续时间和 IP
 - **Recovery 中间件**：从 panic 中恢复并返回 500 错误响应
 
-如果需要为 Default 实例自定义日志，请使用 `New()` 创建并手动添加中间件：
-
-```go
-customLogger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-    Level: slog.LevelInfo,
-}))
-app := ares.New(ares.WithLogger(customLogger))
-app.Use(logger.New(logger.WithLogger(app.Logger())))
-app.Use(recovery.New(recovery.WithLogger(app.Logger())))
-```
+`ares.Default(ares.WithLogger(log))` 让框架、访问日志和 panic 恢复共用同一个 slog 实例。
 
 ### 自定义日志
 
@@ -610,24 +608,19 @@ Ares 专为高性能设计：
 **优化**：
 - **Context 池**：使用 `sync.Pool` 重用 Context 对象，减少 GC 压力
 - **零反射**：查询参数辅助函数使用直接类型转换，无反射开销
-- **高效路由器**：基于 chi 的基数树路由器，O(log n) 查找
+- **中间件**：全局和分组中间件链均只构建一次，供后续请求复用。
 - **最小分配**：全程精心管理内存
 
-**基准测试**（近似值）：
-- 简单 JSON 响应：~65,000 req/s
-- 带查询解析：~60,000 req/s
-- 带 JSON 绑定：~50,000 req/s
-
-性能与 Gin 相当，同时保持标准库兼容性。
+运行 `go test -run '^$' -bench '^BenchmarkRouteParam$' -benchmem .` 测量本机的路由匹配和参数读取开销。
 
 ## 与其他框架的比较
 
 | 特性 | Ares | Gin | Echo |
 |---------|------|-----|------|
-| 依赖 | 1 | 多个 | 多个 |
+| 依赖 | 0 | 多个 | 多个 |
 | 标准库 | ✓ | ✗ | ✗ |
 | 日志 | slog | 自定义 | 自定义 |
-| 路由器 | chi | 自定义 | 自定义 |
+| 路由器 | net/http | 自定义 | 自定义 |
 | 学习曲线 | 低 | 低 | 低 |
 
 ## 许可证

@@ -4,11 +4,11 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 
 ## Project Overview
 
-Ares is a lightweight, high-performance Go web framework built on top of chi router. It emphasizes standard library usage, minimal dependencies, and clean API design.
+Ares is a lightweight, high-performance Go web framework built on net/http.ServeMux. It emphasizes standard library usage, minimal dependencies, and clean API design.
 
 **Key Design Principles:**
 - Standard library first (uses slog, encoding/json, net/http)
-- Only 1 external dependency (chi router)
+- Zero third-party dependencies
 - No reflection or code generation
 - Minimal abstraction over HTTP primitives
 
@@ -56,8 +56,8 @@ go mod tidy
 # Verify dependencies
 go mod verify
 
-# Add new dependency
-go get github.com/go-chi/chi/v5
+# Check that only the Ares module is present
+go list -m all
 ```
 
 ## Architecture
@@ -65,9 +65,9 @@ go get github.com/go-chi/chi/v5
 ### Core Components
 
 **ares.go** - Framework core
-- `Ares` struct embeds `chi.Mux` for routing
+- `Ares` uses a private `http.ServeMux` for routing
 - `Handler` type: `func(*Context) error` - returns error for clean error handling
-- Factory methods: `New()` (bare), `Default()` (with logger + recovery middleware)
+- Factory methods: `New()` (bare), `Default(opts...)` (shared logger + recovery middleware)
 - Route registration: `GET()`, `POST()`, `PUT()`, `DELETE()`, `PATCH()`
 - `wrapHandler()` converts Ares handlers to http.HandlerFunc, handles errors automatically
 - `Group` support for route grouping with shared prefix and middleware
@@ -77,7 +77,7 @@ go get github.com/go-chi/chi/v5
 - Uses `sync.Pool` for object reuse (performance optimization)
 - Provides helper methods: `JSON()`, `Bind()`, `Param()`, `Query*()`, `FormValue()`, etc.
 - Key-value storage: `Set()`, `Get()`, `MustGet()`, `GetString()`, `GetInt()`, `GetBool()`
-- Tracks if response was written via an internal `trackingWriter` (also reachable through `Unwrap()`), the single source of truth for "has a response been sent"
+- Tracks if response was written via an internal `internal/responsewriter.Writer` (also reachable through `Unwrap()`), the single source of truth for "has a response been sent"
 - Static file serving: `Static()` for directories, `StaticFile()` for single files
 - Streaming support: `Flush()` for SSE/streaming, `Unwrap()` to access underlying ResponseWriter (writes through it are still tracked)
 
@@ -169,8 +169,8 @@ app.ServeHTTP(rr, req)
 1. **Context lifecycle**: Always call `ctx.release()` after handler completes to return to pool
 2. **Error handling**: Handler errors are logged and auto-responded if response not written; the response body never contains a plain error's raw message, only `*errors.Error`'s `Message`
 3. **Middleware order**: Applied in reverse order when wrapping handlers (LIFO)
-4. **Response tracking**: `trackingWriter` is the single source of truth for "has a response been written", including writes made through `Unwrap()`
-5. **Chi integration**: Uses `chi.URLParam()` for route parameters, embeds `chi.Mux` for routing; `Group` delegates middleware composition to chi's own `With()`
+4. **Response tracking**: `internal/responsewriter.Writer` is the single source of truth for "has a response been written", including writes made through `Unwrap()`
+5. **Routing**: Use `Request.PathValue` for route parameters. Global middleware wraps the mux once and group middleware wraps each registered handler.
 6. **Graceful shutdown**: `Run()` cancels a context on SIGINT/SIGTERM; `Server.Start(ctx)` honors that cancellation and runs the graceful shutdown itself
 7. **Context keys**: Uses typed key values for context keys to avoid collisions (e.g., `contextkeys.HandlerError`)
 8. **Error propagation**: A single `contextkeys.ErrorBox`, installed by the logger middleware and filled in by the framework, is the only channel handler errors travel through to reach middleware

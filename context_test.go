@@ -17,8 +17,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/go-chi/chi/v5"
 )
 
 func newTestReq(method, path string, body io.Reader) *http.Request {
@@ -255,9 +253,8 @@ func TestContextStoreInHandler(t *testing.T) {
 func TestContextParam(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Create a chi router to test URL parameters
-	r := chi.NewRouter()
-	r.Get("/users/{id}", func(w http.ResponseWriter, req *http.Request) {
+	r := http.NewServeMux()
+	r.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, req *http.Request) {
 		ctx := NewContext(w, req, logger)
 		defer ctx.release()
 

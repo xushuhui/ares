@@ -1,12 +1,12 @@
 package recovery
 
 import (
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"runtime/debug"
-	"strings"
+
+	"github.com/xushuhui/ares/internal/responsewriter"
 )
 
 // Option is recovery option.
@@ -45,33 +45,6 @@ func WithRecoveryHandler(handler func(http.ResponseWriter, *http.Request, any)) 
 	}
 }
 
-// trackingResponseWriter records whether a response has already been
-// written, so the panic handler below doesn't write a fresh 500 body on top
-// of a response the handler already started sending (which would corrupt
-// the body or panic with "superfluous WriteHeader").
-type trackingResponseWriter struct {
-	http.ResponseWriter
-	written bool
-}
-
-func (w *trackingResponseWriter) WriteHeader(code int) {
-	w.written = true
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *trackingResponseWriter) Write(b []byte) (int, error) {
-	w.written = true
-	return w.ResponseWriter.Write(b)
-}
-
-func (w *trackingResponseWriter) Flush() {
-	_ = http.NewResponseController(w.ResponseWriter).Flush()
-}
-
-func (w *trackingResponseWriter) Unwrap() http.ResponseWriter {
-	return w.ResponseWriter
-}
-
 // New returns a middleware that recovers from panics
 func New(opts ...Option) func(http.Handler) http.Handler {
 	o := &options{
@@ -89,7 +62,7 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			tw := &trackingResponseWriter{ResponseWriter: w}
+			tw := responsewriter.Wrap(w)
 
 			defer func() {
 				if err := recover(); err != nil {
@@ -97,32 +70,32 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 					fields := make([]any, 0, 6)
 					fields = append(fields, "error", err, "path", r.URL.Path, "method", r.Method)
 
-					// Add formatted stack trace if enabled
+					// Add stack trace if enabled
 					if o.enableStackTrace {
-						stack := formatStack(debug.Stack())
+						stack := string(debug.Stack())
 						fields = append(fields, "stack", stack)
 					}
 
 					// Log the panic
 					o.logger.Error("panic recovered", fields...)
 
-					// Use custom recovery handler if provided
-					if o.recoveryHandler != nil {
-						o.recoveryHandler(w, r, err)
-						return
-					}
-
 					// If the handler already wrote part of the response before
 					// panicking, writing a fresh status/body now would corrupt
 					// it (or panic again with "superfluous WriteHeader").
-					if tw.written {
+					if tw.Written() {
+						return
+					}
+
+					// Use custom recovery handler if provided
+					if o.recoveryHandler != nil {
+						o.recoveryHandler(tw, r, err)
 						return
 					}
 
 					// Default recovery response
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusInternalServerError)
-					if _, werr := w.Write([]byte(`{"error":"Internal Server Error"}`)); werr != nil {
+					tw.Header().Set("Content-Type", "application/json")
+					tw.WriteHeader(http.StatusInternalServerError)
+					if _, werr := tw.Write([]byte(`{"error":"Internal Server Error"}`)); werr != nil {
 						o.logger.Error("failed to write recovery response", "error", werr)
 					}
 				}
@@ -131,29 +104,4 @@ func New(opts ...Option) func(http.Handler) http.Handler {
 			next.ServeHTTP(tw, r)
 		})
 	}
-}
-
-// formatStack formats the stack trace for better readability
-func formatStack(stack []byte) string {
-	lines := strings.Split(string(stack), "\n")
-	var formatted []string
-
-	for i := range lines {
-		line := strings.TrimSpace(lines[i])
-
-		// Skip empty lines and goroutine header
-		if line == "" || strings.HasPrefix(line, "goroutine") {
-			continue
-		}
-
-		// Function name line
-		if !strings.HasPrefix(line, "\t") && !strings.Contains(line, ".go:") {
-			formatted = append(formatted, fmt.Sprintf("  → %s", line))
-		} else if strings.Contains(line, ".go:") {
-			// File location line - extract file and line number
-			formatted = append(formatted, fmt.Sprintf("    %s", line))
-		}
-	}
-
-	return strings.Join(formatted, "\n")
 }

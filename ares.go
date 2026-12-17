@@ -7,10 +7,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	aresErrors "github.com/xushuhui/ares/errors"
 	"github.com/xushuhui/ares/internal/contextkeys"
 	"github.com/xushuhui/ares/middleware/logger"
@@ -25,14 +26,26 @@ type AresOption func(*Ares)
 
 // ServerOptions defines HTTP server configuration
 type ServerOptions struct {
-	ReadTimeout     time.Duration
-	WriteTimeout    time.Duration
-	IdleTimeout     time.Duration
-	ShutdownTimeout time.Duration
+	ReadHeaderTimeout time.Duration
+	MaxHeaderBytes    int
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+	ShutdownTimeout   time.Duration
 }
 
 // Option defines a function that configures ServerOptions
 type Option func(*ServerOptions)
+
+// WithReadHeaderTimeout sets the deadline for reading HTTP headers.
+func WithReadHeaderTimeout(d time.Duration) Option {
+	return func(o *ServerOptions) { o.ReadHeaderTimeout = d }
+}
+
+// WithMaxHeaderBytes sets the maximum request header size.
+func WithMaxHeaderBytes(n int) Option {
+	return func(o *ServerOptions) { o.MaxHeaderBytes = n }
+}
 
 // WithReadTimeout sets the read timeout
 func WithReadTimeout(d time.Duration) Option {
@@ -65,10 +78,12 @@ func WithShutdownTimeout(d time.Duration) Option {
 // defaultServerOptions returns default server configuration
 func defaultServerOptions() ServerOptions {
 	return ServerOptions{
-		ReadTimeout:     30 * time.Second,
-		WriteTimeout:    30 * time.Second,
-		IdleTimeout:     60 * time.Second,
-		ShutdownTimeout: 10 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		MaxHeaderBytes:    http.DefaultMaxHeaderBytes,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		ShutdownTimeout:   10 * time.Second,
 	}
 }
 
@@ -85,8 +100,12 @@ func resolveServerOptions(opts ...Option) ServerOptions {
 
 // Ares is the main framework instance
 type Ares struct {
-	*chi.Mux
-	logger *slog.Logger
+	limits      requestLimits
+	mux         *http.ServeMux
+	middlewares []func(http.Handler) http.Handler
+	initHandler sync.Once
+	handler     http.Handler
+	logger      *slog.Logger
 }
 
 // Group represents a route group with common prefix and middleware
@@ -99,14 +118,17 @@ type Group struct {
 // WithLogger sets a custom logger for Ares
 func WithLogger(logger *slog.Logger) AresOption {
 	return func(a *Ares) {
-		a.logger = logger
+		if logger != nil {
+			a.logger = logger
+		}
 	}
 }
 
 // New creates a new Ares instance with optional configuration
 func New(opts ...AresOption) *Ares {
 	a := &Ares{
-		Mux:    chi.NewRouter(),
+		mux:    http.NewServeMux(),
+		limits: defaultLimits(),
 		logger: slog.New(slog.NewJSONHandler(os.Stdout, nil)),
 	}
 
@@ -119,9 +141,9 @@ func New(opts ...AresOption) *Ares {
 }
 
 // Default creates a new Ares instance with default middleware (logger and recovery)
-func Default() *Ares {
-	a := New()
-	a.Use(logger.New(), recovery.New())
+func Default(opts ...AresOption) *Ares {
+	a := New(opts...)
+	a.Use(logger.New(logger.WithLogger(a.logger)), recovery.New(recovery.WithLogger(a.logger)))
 	return a
 }
 
@@ -133,7 +155,7 @@ func (a *Ares) Logger() *slog.Logger {
 // wrapHandler converts HandlerFunc to http.HandlerFunc
 func (a *Ares) wrapHandler(h Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		ctx := NewContext(w, r, a.logger)
+		ctx := newContext(w, r, a.logger, a.limits)
 		defer ctx.release() // Return to pool after use
 
 		if err := h(ctx); err != nil {
@@ -159,13 +181,15 @@ func (a *Ares) wrapHandler(h Handler) http.HandlerFunc {
 				// Handlers that want a specific status/message use *errors.Error.
 				msg := "Internal Server Error"
 				var httpErr *aresErrors.Error
-				if errors.As(err, &httpErr) {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					code = http.StatusRequestEntityTooLarge
+					msg = http.StatusText(code)
+				} else if errors.As(err, &httpErr) {
 					code = httpErr.Code
 					msg = httpErr.Message
 				}
-				errorResponse := make(map[string]string, 1)
-				errorResponse["error"] = msg
-				_ = ctx.JSON(code, errorResponse)
+				_ = ctx.JSON(code, map[string]string{"error": msg})
 			}
 		}
 	}
@@ -173,43 +197,40 @@ func (a *Ares) wrapHandler(h Handler) http.HandlerFunc {
 
 // GET registers a GET route
 func (a *Ares) GET(pattern string, h Handler) {
-	a.Get(pattern, a.wrapHandler(h))
+	a.Method(http.MethodGet, pattern, a.wrapHandler(h))
 }
 
 // POST registers a POST route
 func (a *Ares) POST(pattern string, h Handler) {
-	a.Post(pattern, a.wrapHandler(h))
+	a.Method(http.MethodPost, pattern, a.wrapHandler(h))
 }
 
 // PUT registers a PUT route
 func (a *Ares) PUT(pattern string, h Handler) {
-	a.Put(pattern, a.wrapHandler(h))
+	a.Method(http.MethodPut, pattern, a.wrapHandler(h))
 }
 
 // DELETE registers a DELETE route
 func (a *Ares) DELETE(pattern string, h Handler) {
-	a.Delete(pattern, a.wrapHandler(h))
+	a.Method(http.MethodDelete, pattern, a.wrapHandler(h))
 }
 
 // PATCH registers a PATCH route
 func (a *Ares) PATCH(pattern string, h Handler) {
-	a.Patch(pattern, a.wrapHandler(h))
+	a.Method(http.MethodPatch, pattern, a.wrapHandler(h))
 }
 
 // Static serves files from the given file system root
 // Example: app.Static("/static", "./public")
 func (a *Ares) Static(pattern string, root string) {
-	fs := http.FileServer(http.Dir(root))
-	a.Get(pattern+"/*", func(w http.ResponseWriter, r *http.Request) {
-		r.URL.Path = r.URL.Path[len(pattern):]
-		fs.ServeHTTP(w, r)
-	})
+	prefix := strings.TrimSuffix(pattern, "/")
+	a.Method(http.MethodGet, prefix+"/*", http.StripPrefix(prefix, http.FileServer(http.Dir(root))))
 }
 
 // StaticFile serves a single file
 // Example: app.StaticFile("/favicon.ico", "./favicon.ico")
 func (a *Ares) StaticFile(pattern string, filepath string) {
-	a.Get(pattern, func(w http.ResponseWriter, r *http.Request) {
+	a.MethodFunc(http.MethodGet, pattern, func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, filepath)
 	})
 }
@@ -280,10 +301,7 @@ func (g *Group) Group(pattern string, middlewares ...func(http.Handler) http.Han
 	}
 }
 
-// handle registers a route with the given method, delegating middleware
-// composition to chi's own With() instead of reimplementing it.
+// Group middleware runs after ServeMux has populated path parameters.
 func (g *Group) handle(method, pattern string, h Handler) {
-	fullPath := g.prefix + pattern
-	wrappedHandler := g.ares.wrapHandler(h)
-	g.ares.With(g.middlewares...).Method(method, fullPath, wrappedHandler)
+	g.ares.Method(method, g.prefix+pattern, chain(g.ares.wrapHandler(h), g.middlewares))
 }

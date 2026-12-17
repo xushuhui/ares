@@ -126,20 +126,23 @@ Ares 框架遵循以下设计原则：
 #### 1. **Ares 结构体** - 框架核心
 ```go
 type Ares struct {
-    *chi.Mux        // 嵌入 Chi 路由器（提供路由能力）
+    mux *http.ServeMux
+    middlewares []func(http.Handler) http.Handler
+    initHandler sync.Once
+    handler http.Handler
     logger *slog.Logger  // 日志记录器
 }
 ```
 
 **设计思想：**
-- 使用**组合**而非继承（嵌入 `chi.Mux`）
+- 由私有 `http.ServeMux` 匹配路由，详见[路由决策](docs/adr/0001-standard-library-router.md)
 - 只保留核心字段，保持轻量
 - 通过选项模式灵活配置
 
 #### 2. **Context 结构体** - 请求上下文
 ```go
 type Context struct {
-    http.ResponseWriter  // 响应写入器（内部为 trackingWriter，Unwrap() 拿到的写入也会被追踪）
+    http.ResponseWriter  // 响应写入器（内部为共享的 responsewriter.Writer，Unwrap() 拿到的写入也会被追踪）
     Request *http.Request    // 请求对象
     logger  *slog.Logger     // 日志记录器
     store   map[string]any   // 键值存储（用于中间件间传递数据）
@@ -277,8 +280,8 @@ func (g *Group) handle(method, pattern string, h Handler) {
     // 2. 包装 Handler
     wrappedHandler := g.ares.wrapHandler(h)
 
-    // 3. 中间件组合直接委托给 chi 的 With()，不再手动实现
-    g.ares.With(g.middlewares...).Method(method, fullPath, wrappedHandler)
+    // 3. 注册时组合组内中间件
+    g.ares.Method(method, fullPath, chain(wrappedHandler, g.middlewares))
 }
 ```
 
@@ -777,7 +780,7 @@ func DivideHandler(ctx *ares.Context) error {
 
 | 特性 | Ares | Gin | Echo |
 |------|------|-----|------|
-| 路由器 | Chi (Radix Tree) | 自研 (Radix Tree) | 自研 (Radix Tree) |
+| 路由器 | net/http.ServeMux | 自研 (Radix Tree) | 自研 (Radix Tree) |
 | Handler 签名 | `func(*Context) error` | `func(*Context)` | `func(*Context) error` |
 | 中间件模式 | `func(Handler)Handler` | `func(*Context)` | `func(Handler, Handler) Handler` |
 | Group 支持 | ✅ | ✅ | ✅ |
