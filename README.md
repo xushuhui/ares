@@ -728,3 +728,14 @@ aresctl --help
 ---
 
 **Built with ❤️ by the Ares community**
+
+## Running multiple servers
+
+```go
+func run(router *ares.Ares, workers ...ares.Server) error {
+    httpServer := ares.NewHTTPServer(":8080", router, router.Logger())
+    return ares.NewApp(append([]ares.Server{httpServer}, workers...)...).Run()
+}
+```
+
+`Run` handles SIGINT and SIGTERM. Use `Start(ctx)` for caller-controlled cancellation. Each server must block in Start, observe cancellation during startup and support concurrent, idempotent Stop. An unexpected exit stops all peers. App gives Stop a fresh 10-second context and waits for all servers to return. See the [Cron and Kafka example](https://github.com/xushuhui/ares-contrib/tree/master/examples/servers).

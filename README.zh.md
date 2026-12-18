@@ -728,3 +728,14 @@ aresctl --help
 ---
 
 **由 Ares 社区用 ❤️ 构建**
+
+## 多服务启动
+
+```go
+func run(router *ares.Ares, workers ...ares.Server) error {
+    httpServer := ares.NewHTTPServer(":8080", router, router.Logger())
+    return ares.NewApp(append([]ares.Server{httpServer}, workers...)...).Run()
+}
+```
+
+`Run` 监听 SIGINT 和 SIGTERM，也可用 `Start(ctx)` 自行控制取消。各 Server 的 Start 应阻塞运行，启动期间也要响应取消，Stop 要支持并发和重复调用。任一服务意外退出时，App 会用独立的 10 秒上下文并发调用 Stop，等待所有服务返回。见 [Cron 和 Kafka 示例](https://github.com/xushuhui/ares-contrib/tree/master/examples/servers)。
