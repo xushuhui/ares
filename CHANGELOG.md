@@ -1,3 +1,8 @@
+# v0.2.1
+
+- Add `App` to coordinate multiple `Server` lifecycles: starts servers concurrently, stops all when any exits, and runs graceful shutdown with optional signal handling via `Run`.
+- Clarify router migration and Server/App design docs, and prune redundant comments.
+
 # v0.2.0
 
 - Requires Go 1.27.0 or newer.
