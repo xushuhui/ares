@@ -29,12 +29,10 @@ func TestContextSetGet(t *testing.T) {
 	ctx := NewContext(w, r, logger)
 	defer ctx.release()
 
-	// Test Set and Get
 	ctx.Set("key1", "value1")
 	ctx.Set("key2", 123)
 	ctx.Set("key3", true)
 
-	// Test Get with existing keys
 	if val, ok := ctx.Get("key1"); !ok || val != "value1" {
 		t.Errorf("Expected key1='value1', got %v", val)
 	}
@@ -47,7 +45,6 @@ func TestContextSetGet(t *testing.T) {
 		t.Errorf("Expected key3=true, got %v", val)
 	}
 
-	// Test Get with non-existing key
 	if _, ok := ctx.Get("nonexistent"); ok {
 		t.Error("Expected nonexistent key to return false")
 	}
@@ -62,13 +59,11 @@ func TestContextMustGet(t *testing.T) {
 
 	ctx.Set("key", "value")
 
-	// Test MustGet with existing key
 	val := ctx.MustGet("key")
 	if val != "value" {
 		t.Errorf("Expected 'value', got %v", val)
 	}
 
-	// Test MustGet with non-existing key (should panic)
 	defer func() {
 		if r := recover(); r == nil {
 			t.Error("Expected MustGet to panic for non-existing key")
@@ -87,17 +82,14 @@ func TestContextGetString(t *testing.T) {
 	ctx.Set("string_key", "hello")
 	ctx.Set("int_key", 123)
 
-	// Test GetString with string value
 	if val := ctx.GetString("string_key"); val != "hello" {
 		t.Errorf("Expected 'hello', got %v", val)
 	}
 
-	// Test GetString with non-string value
 	if val := ctx.GetString("int_key"); val != "" {
 		t.Errorf("Expected empty string for non-string value, got %v", val)
 	}
 
-	// Test GetString with non-existing key
 	if val := ctx.GetString("nonexistent"); val != "" {
 		t.Errorf("Expected empty string for non-existing key, got %v", val)
 	}
@@ -113,17 +105,14 @@ func TestContextGetInt(t *testing.T) {
 	ctx.Set("int_key", 42)
 	ctx.Set("string_key", "hello")
 
-	// Test GetInt with int value
 	if val := ctx.GetInt("int_key"); val != 42 {
 		t.Errorf("Expected 42, got %v", val)
 	}
 
-	// Test GetInt with non-int value
 	if val := ctx.GetInt("string_key"); val != 0 {
 		t.Errorf("Expected 0 for non-int value, got %v", val)
 	}
 
-	// Test GetInt with non-existing key
 	if val := ctx.GetInt("nonexistent"); val != 0 {
 		t.Errorf("Expected 0 for non-existing key, got %v", val)
 	}
@@ -139,17 +128,14 @@ func TestContextGetBool(t *testing.T) {
 	ctx.Set("bool_key", true)
 	ctx.Set("string_key", "hello")
 
-	// Test GetBool with bool value
 	if val := ctx.GetBool("bool_key"); val != true {
 		t.Errorf("Expected true, got %v", val)
 	}
 
-	// Test GetBool with non-bool value
 	if val := ctx.GetBool("string_key"); val != false {
 		t.Errorf("Expected false for non-bool value, got %v", val)
 	}
 
-	// Test GetBool with non-existing key
 	if val := ctx.GetBool("nonexistent"); val != false {
 		t.Errorf("Expected false for non-existing key, got %v", val)
 	}
@@ -161,18 +147,14 @@ func TestContextStoreClearing(t *testing.T) {
 	r := newTestReq("GET", "/test", nil)
 	ctx := NewContext(w, r, logger)
 
-	// Set some values
 	ctx.Set("key1", "value1")
 	ctx.Set("key2", "value2")
 
-	// Release context (should clear store)
 	ctx.release()
 
-	// Get context from pool again
 	ctx2 := NewContext(w, r, logger)
 	defer ctx2.release()
 
-	// Store should be empty
 	if _, ok := ctx2.Get("key1"); ok {
 		t.Error("Expected store to be cleared after release")
 	}
@@ -209,11 +191,8 @@ func TestContextStoreResetStrategy(t *testing.T) {
 func TestContextStoreInHandler(t *testing.T) {
 	app := New()
 
-	// Middleware that sets a value
 	app.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// We need to extract the Context from the handler
-			// This is a simplified test
 			next.ServeHTTP(w, r)
 		})
 	})
@@ -277,7 +256,6 @@ func TestContextQuery(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Test Query
 	if name := ctx.Query("name"); name != "john" {
 		t.Errorf("Expected name='john', got '%s'", name)
 	}
@@ -295,12 +273,10 @@ func TestContextQueryDefault(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Test with existing parameter
 	if name := ctx.QueryDefault("name", "default"); name != "john" {
 		t.Errorf("Expected name='john', got '%s'", name)
 	}
 
-	// Test with missing parameter
 	if age := ctx.QueryDefault("age", "25"); age != "25" {
 		t.Errorf("Expected default value '25', got '%s'", age)
 	}
@@ -314,17 +290,14 @@ func TestContextQueryInt(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Test valid int
 	if age := ctx.QueryInt("age", 0); age != 30 {
 		t.Errorf("Expected age=30, got %d", age)
 	}
 
-	// Test invalid int (should return default)
 	if invalid := ctx.QueryInt("invalid", 25); invalid != 25 {
 		t.Errorf("Expected default value 25 for invalid int, got %d", invalid)
 	}
 
-	// Test missing parameter
 	if missing := ctx.QueryInt("missing", 50); missing != 50 {
 		t.Errorf("Expected default value 50 for missing parameter, got %d", missing)
 	}
@@ -338,22 +311,18 @@ func TestContextQueryBool(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Test true value
 	if active := ctx.QueryBool("active", false); active != true {
 		t.Errorf("Expected active=true, got %v", active)
 	}
 
-	// Test false value
 	if inactive := ctx.QueryBool("inactive", true); inactive != false {
 		t.Errorf("Expected inactive=false, got %v", inactive)
 	}
 
-	// Test invalid bool (should return default)
 	if invalid := ctx.QueryBool("invalid", true); invalid != true {
 		t.Errorf("Expected default value true for invalid bool, got %v", invalid)
 	}
 
-	// Test missing parameter
 	if missing := ctx.QueryBool("missing", true); missing != true {
 		t.Errorf("Expected default value true for missing parameter, got %v", missing)
 	}
@@ -367,17 +336,14 @@ func TestContextQueryFloat(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Test valid float
 	if score := ctx.QueryFloat("score", 0.0); score != 95.5 {
 		t.Errorf("Expected score=95.5, got %f", score)
 	}
 
-	// Test invalid float (should return default)
 	if invalid := ctx.QueryFloat("invalid", 100.0); invalid != 100.0 {
 		t.Errorf("Expected default value 100.0 for invalid float, got %f", invalid)
 	}
 
-	// Test missing parameter
 	if missing := ctx.QueryFloat("missing", 75.0); missing != 75.0 {
 		t.Errorf("Expected default value 75.0 for missing parameter, got %f", missing)
 	}
@@ -409,7 +375,6 @@ func TestContextJSON(t *testing.T) {
 		t.Errorf("Expected Content-Type 'application/json', got '%s'", contentType)
 	}
 
-	// Verify JSON content
 	var result map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
 		t.Errorf("Failed to unmarshal response: %v", err)
@@ -524,7 +489,6 @@ func TestContextCookie(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Test existing cookie
 	cookie, err := ctx.Cookie("session")
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
@@ -533,7 +497,6 @@ func TestContextCookie(t *testing.T) {
 		t.Errorf("Expected session='abc123', got '%s'", cookie.Value)
 	}
 
-	// Test non-existing cookie
 	_, err = ctx.Cookie("missing")
 	if err == nil {
 		t.Error("Expected error for missing cookie")
@@ -595,7 +558,6 @@ func TestContextRedirectInvalidCode(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Use invalid redirect code - should default to 302
 	err := ctx.Redirect(200, "/new-location")
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
@@ -616,7 +578,6 @@ func TestContextGetSetHeader(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Test GetHeader
 	auth := ctx.GetHeader("Authorization")
 	if auth != "Bearer token123" {
 		t.Errorf("Expected Authorization='Bearer token123', got '%s'", auth)
@@ -632,7 +593,6 @@ func TestContextGetSetHeader(t *testing.T) {
 		t.Errorf("Expected empty string for missing header, got '%s'", missing)
 	}
 
-	// Test SetHeader
 	ctx.SetHeader("X-Custom-Header", "custom-value")
 	ctx.SetHeader("X-API-Version", "1.0")
 
@@ -648,7 +608,6 @@ func TestContextGetSetHeader(t *testing.T) {
 func TestContextFile(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Create a temporary file
 	tempFile := filepath.Join(os.TempDir(), "test_file.txt")
 	content := "Hello, World!"
 	err := os.WriteFile(tempFile, []byte(content), 0o644)
@@ -693,7 +652,6 @@ func TestContextFileNotFound(t *testing.T) {
 func TestContextAttachment(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Create a temporary file
 	tempFile := filepath.Join(os.TempDir(), "test_attachment.txt")
 	content := "Attachment content"
 	err := os.WriteFile(tempFile, []byte(content), 0o644)
@@ -733,7 +691,6 @@ func TestContextAttachment(t *testing.T) {
 func TestContextAttachmentDefaultFilename(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Create a temporary file
 	tempFile := filepath.Join(os.TempDir(), "default_name.txt")
 	content := "Default filename test"
 	err := os.WriteFile(tempFile, []byte(content), 0o644)
@@ -747,7 +704,6 @@ func TestContextAttachmentDefaultFilename(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Use empty filename - should use base name only
 	err = ctx.Attachment(tempFile, "")
 	if err != nil {
 		t.Errorf("Unexpected error: %v", err)
@@ -829,7 +785,6 @@ func TestContextStream(t *testing.T) {
 func TestContextMultipartForm(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Create multipart form data
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 	_ = writer.WriteField("name", "john")
@@ -859,7 +814,6 @@ func TestContextMultipartForm(t *testing.T) {
 func TestContextFormFile(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Create multipart form with file
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 
@@ -895,7 +849,6 @@ func TestContextFormFile(t *testing.T) {
 func TestContextFormFileNotFound(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Create form without file
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 	_ = writer.WriteField("name", "john")
@@ -916,7 +869,6 @@ func TestContextFormFileNotFound(t *testing.T) {
 func TestContextSaveUploadedFile(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
-	// Create multipart form with file
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 
@@ -947,7 +899,6 @@ func TestContextSaveUploadedFile(t *testing.T) {
 		t.Errorf("Unexpected error: %v", err)
 	}
 
-	// Verify file was saved correctly
 	savedContent, err := os.ReadFile(tempFile)
 	if err != nil {
 		t.Fatalf("Failed to read saved file: %v", err)
@@ -966,18 +917,15 @@ func TestContextWriteTracking(t *testing.T) {
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Initially should not be written
 	if ctx.isWritten() {
 		t.Error("Expected written=false initially")
 	}
 
-	// WriteHeader should set written=true
 	ctx.WriteHeader(http.StatusOK)
 	if !ctx.isWritten() {
 		t.Error("Expected written=true after WriteHeader")
 	}
 
-	// Multiple WriteHeader calls should not change status
 	ctx.WriteHeader(http.StatusBadRequest)
 	if w.Code != http.StatusOK {
 		t.Errorf("Expected status 200 (first call), got %d", w.Code)
@@ -1011,7 +959,6 @@ func TestContextWriteMethod(t *testing.T) {
 	}
 }
 
-// Benchmark tests for performance-critical methods
 func BenchmarkContextQuery(b *testing.B) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	req := httptest.NewRequestWithContext(context.Background(), "GET", "/test?name=john&age=30&active=true", nil)
@@ -1071,16 +1018,13 @@ func TestContextFlushNotSupported(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 
 	req := newTestReq("GET", "/test", nil)
-	// Create a custom ResponseWriter that doesn't implement http.Flusher
 	w := &nonFlusherResponseWriter{}
 	ctx := NewContext(w, req, logger)
 	defer ctx.release()
 
-	// Test Flush with non-flusher ResponseWriter
 	ctx.Flush()
 }
 
-// nonFlusherResponseWriter is a ResponseWriter that doesn't implement http.Flusher
 type nonFlusherResponseWriter struct {
 	statusCode int
 	headers    http.Header

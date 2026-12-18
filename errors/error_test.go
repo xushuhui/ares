@@ -285,17 +285,14 @@ func TestError_JSONUnmarshaling(t *testing.T) {
 }
 
 func TestError_Interface(t *testing.T) {
-	// Test that Error implements error interface
 	var _ error = &Error{}
 
 	err := New(500, "test error")
 
-	// Test that it satisfies the error interface
 	if err.Error() == "" {
 		t.Error("Error() returned empty string")
 	}
 
-	// Test type assertion
 	customErr, ok := err.(*Error)
 	if !ok {
 		t.Fatal("Type assertion to *Error failed")
@@ -396,7 +393,6 @@ func TestError_EmptyMessage(t *testing.T) {
 }
 
 func TestError_NilError(t *testing.T) {
-	// Test that nil error behaves correctly
 	var err *Error
 	if err != nil {
 		t.Error("Expected nil *Error to be nil")
@@ -404,7 +400,6 @@ func TestError_NilError(t *testing.T) {
 }
 
 func TestError_ErrorStringConsistency(t *testing.T) {
-	// Test that Error() method produces consistent output
 	err := &Error{
 		Code:    404,
 		Message: "Resource not found",
@@ -417,7 +412,6 @@ func TestError_ErrorStringConsistency(t *testing.T) {
 		t.Errorf("Error() = %v, want %v", errorStr, expected)
 	}
 
-	// Test consistency across multiple calls
 	if err.Error() != errorStr {
 		t.Error("Error() method returned different strings on multiple calls")
 	}

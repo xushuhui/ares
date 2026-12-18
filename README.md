@@ -10,7 +10,7 @@ A lightweight, zero-dependency Go web framework built on `net/http`.
 - **Standard Library First**: Uses Go's standard library (slog, encoding/json)
 - **Simple API**: Clean and intuitive handler signature
 - **Routing**: HTTP method matching and named parameters with `http.ServeMux`
-- **Graceful Shutdown**: Built-in support for graceful server shutdown
+- [Server and App](#server-and-app) coordinate HTTP, scheduled jobs and consumers
 - **Middleware**: Logger and Recovery middleware included
 - **Rich Ecosystem**: Extended middleware and application templates available
 
@@ -220,7 +220,7 @@ app.StaticFile("/favicon.ico", "./favicon.ico")  // Serve single file
 
 Register global middleware before the first route. Paths ending in `/` match exactly. Use `/files/{path...}` for a subtree or `/files/*` with `ctx.Param("*")`. GET also serves HEAD unless an explicit HEAD route exists. ServeMux canonicalizes paths and panics on conflicting patterns.
 
-Migrating from Chi? Replace promoted methods such as `Get` and `Route` with `MethodFunc` and `Group`. Use `Method` for an http.Handler, or `Handle` for all methods. Validate regex constraints in middleware. The embedded mux and Chi-specific APIs are no longer exposed.
+Ares keeps its `http.ServeMux` private. Register an `http.HandlerFunc` with `MethodFunc`, an `http.Handler` with `Method`, or a handler for all methods with `Handle`. Use `Group` for shared prefixes and middleware to validate path parameters.
 
 #### Route Groups
 
@@ -484,9 +484,17 @@ logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 app := ares.New(ares.WithLogger(logger))
 ```
 
-### Server Interface
+### Server and App
 
-Ares uses a `Server` interface for server implementations, allowing for flexibility and testability:
+For HTTP alone, call `router.Run(":8080")`. To run HTTP, scheduled jobs or message consumers together, pass each service to `ares.NewApp` as an `ares.Server`. A worker-only process can omit HTTP entirely.
+
+| Type | Responsibility |
+| --- | --- |
+| `*ares.Ares` | Implements `http.Handler` for routing and HTTP middleware |
+| `ares.Server` | Owns one service’s lifecycle. `ares.NewHTTPServer` wraps a router as an HTTP server |
+| `*ares.App` | Starts services concurrently in one process, handles signals, coordinates shutdown and collects errors |
+
+#### Server interface
 
 ```go
 type Server interface {
@@ -495,55 +503,76 @@ type Server interface {
 }
 ```
 
-The framework provides an HTTP server implementation (`httpServer`) that is used internally by the `Run` method. You can also create custom server implementations:
+- `Start` blocks until the service exits and observes cancellation even during startup. If it launches a goroutine and returns `nil` before cancellation, App reports an unexpected exit.
+- `Stop` must tolerate repeated calls and run concurrently with `Start`. Stop accepting new work and drain in-flight work. Even if `Stop` returns early, `Start` should wait for cleanup to finish.
+- The interface uses the standard library’s `context.Context`. HTTP handlers use `*ares.Context`, while jobs and consumers keep their own handler signatures.
+
+#### Running multiple servers
+
+Save this example as `main.go` and run `go run .`. Visit `http://127.0.0.1:8080/ping` for a JSON response. The terminal prints a heartbeat every second. Press Ctrl+C to stop both servers.
 
 ```go
-// Create a custom HTTP server
-server := ares.NewHTTPServer(":8080", app, app.Logger(),
-    ares.WithReadTimeout(15*time.Second),
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/xushuhui/ares"
 )
 
-// Start server manually
-go func() {
-    if err := server.Start(context.Background()); err != nil {
-        log.Fatal(err)
-    }
-}()
+type heartbeat struct {
+	stop chan struct{}
+	once sync.Once
+}
 
-// Stop server with context
-ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-defer cancel()
-server.Stop(ctx)
+var _ ares.Server = (*heartbeat)(nil)
+
+func (h *heartbeat) Start(ctx context.Context) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-h.stop:
+			return nil
+		case <-ticker.C:
+			log.Print("heartbeat")
+		}
+	}
+}
+
+func (h *heartbeat) Stop(context.Context) error {
+	h.once.Do(func() { close(h.stop) })
+	return nil
+}
+
+func main() {
+	router := ares.New()
+	router.GET("/ping", func(c *ares.Context) error {
+		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	httpServer := ares.NewHTTPServer("127.0.0.1:8080", router, router.Logger())
+	worker := &heartbeat{stop: make(chan struct{})}
+	app := ares.NewApp(httpServer, worker)
+	if err := app.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
-**For programmatic control**, use the Server interface directly:
+The heartbeat instance is single-use. Create a fresh instance for another run. For cron expressions or Kafka consumer groups, see the [Cron and Kafka example](https://github.com/xushuhui/ares-contrib/tree/master/examples/servers).
 
-```go
-app := ares.New()
+#### Shutdown and errors
 
-// Create server with explicit control
-server := ares.NewHTTPServer(":8080", app, app.Logger())
-
-// Start server in a goroutine
-go func() {
-    if err := server.Start(context.Background()); err != nil {
-        log.Fatal(err)
-    }
-}()
-
-// Stop server from another goroutine or signal handler
-ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-defer cancel()
-server.Stop(ctx)
-```
-
-This design allows for:
-- **Separation of concerns**: Ares handles routing, Server handles lifecycle
-- **No circular references**: Clean dependency graph
-- **Custom server implementations**: Easy to implement HTTPS, HTTP/2, gRPC
-- **Better testability**: Mock servers without affecting Ares
-- **Explicit control**: Clear ownership of server lifecycle
-
+1. `app.Run()` handles SIGINT and SIGTERM. If the caller owns signal handling, use the blocking `app.Start(ctx)` and cancel `ctx` to request shutdown.
+2. On a shutdown request or any server exit, App cancels the shared run context and calls every server’s `Stop` concurrently with a fresh 10-second context. Services in one App stop together. Use separate processes for fault isolation.
+3. Call `app.Stop(ctx)` from another goroutine to request shutdown. Its deadline only limits that caller’s wait. App waits for every `Start` and `Stop` to return and combines errors with `errors.Join`. A service that ignores cancellation can delay shutdown beyond 10 seconds. Close shared resources such as database pools after `Run` or `Start` returns.
 
 ## Examples
 
@@ -558,6 +587,7 @@ ares/
 ├── router.go                # http.ServeMux routing and middleware chaining
 ├── context.go               # Pooled request/response Context helpers
 ├── limits.go                # Body and multipart upload limits
+├── app.go                   # App lifecycle and shutdown coordination
 ├── server.go                # Server interface and graceful HTTP shutdown
 ├── errors/                  # Structured HTTP error helpers
 ├── internal/
@@ -728,14 +758,3 @@ aresctl --help
 ---
 
 **Built with ❤️ by the Ares community**
-
-## Running multiple servers
-
-```go
-func run(router *ares.Ares, workers ...ares.Server) error {
-    httpServer := ares.NewHTTPServer(":8080", router, router.Logger())
-    return ares.NewApp(append([]ares.Server{httpServer}, workers...)...).Run()
-}
-```
-
-`Run` handles SIGINT and SIGTERM. Use `Start(ctx)` for caller-controlled cancellation. Each server must block in Start, observe cancellation during startup and support concurrent, idempotent Stop. An unexpected exit stops all peers. App gives Stop a fresh 10-second context and waits for all servers to return. See the [Cron and Kafka example](https://github.com/xushuhui/ares-contrib/tree/master/examples/servers).

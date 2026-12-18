@@ -75,7 +75,6 @@ func WithShutdownTimeout(d time.Duration) Option {
 	}
 }
 
-// defaultServerOptions returns default server configuration
 func defaultServerOptions() ServerOptions {
 	return ServerOptions{
 		ReadHeaderTimeout: 5 * time.Second,
@@ -87,9 +86,7 @@ func defaultServerOptions() ServerOptions {
 	}
 }
 
-// resolveServerOptions applies opts on top of the defaults, in one place, so
-// callers that need the resolved ServerOptions (Run) and callers that just
-// want a Server (NewHTTPServer) don't each parse the same opts slice.
+// Run and NewHTTPServer share defaults and apply each option only once.
 func resolveServerOptions(opts ...Option) ServerOptions {
 	o := defaultServerOptions()
 	for _, fn := range opts {
@@ -132,7 +129,6 @@ func New(opts ...AresOption) *Ares {
 		logger: slog.New(slog.NewJSONHandler(os.Stdout, nil)),
 	}
 
-	// Apply options
 	for _, opt := range opts {
 		opt(a)
 	}
@@ -152,18 +148,13 @@ func (a *Ares) Logger() *slog.Logger {
 	return a.logger
 }
 
-// wrapHandler converts HandlerFunc to http.HandlerFunc
 func (a *Ares) wrapHandler(h Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := newContext(w, r, a.logger, a.limits)
-		defer ctx.release() // Return to pool after use
+		defer ctx.release()
 
 		if err := h(ctx); err != nil {
-			// Record the error for the logger middleware, which runs as a plain
-			// http.Handler and never sees *ares.Context. The logger installs a
-			// contextkeys.ErrorBox on the request context before calling next;
-			// fill it in if present. See ErrorBox's doc comment for why a box
-			// (rather than a value set via "*r = ...") is required.
+			// The HTTP logger cannot access *Context, so it reads errors through ErrorBox.
 			if box, ok := r.Context().Value(contextkeys.HandlerError).(*contextkeys.ErrorBox); ok {
 				box.Err = err
 			}
@@ -250,8 +241,7 @@ func (a *Ares) Run(addr string, opts ...Option) error {
 	opt := resolveServerOptions(opts...)
 	server := newHTTPServer(addr, a, a.logger, opt)
 
-	// Turn SIGINT/SIGTERM into ctx cancellation; Start honors ctx and runs the
-	// graceful shutdown itself, using opt.ShutdownTimeout as its deadline.
+	// Start handles graceful shutdown when the signal context is canceled.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

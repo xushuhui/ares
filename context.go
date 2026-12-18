@@ -19,7 +19,6 @@ import (
 	"github.com/xushuhui/ares/internal/responsewriter"
 )
 
-// contextPool is a sync.Pool for Context objects
 var contextPool = sync.Pool{
 	New: func() any {
 		return &Context{}
@@ -36,7 +35,7 @@ type Context struct {
 	http.ResponseWriter
 	Request *http.Request
 	logger  *slog.Logger
-	store   map[string]any // Key-value storage for passing data between middleware
+	store   map[string]any
 }
 
 // NewContext creates a new Context instance from the pool
@@ -57,7 +56,6 @@ func newContext(w http.ResponseWriter, r *http.Request, logger *slog.Logger, lim
 	return ctx
 }
 
-// release returns the Context to the pool
 func (c *Context) release() {
 	c.ResponseWriter = nil
 	c.Request = nil

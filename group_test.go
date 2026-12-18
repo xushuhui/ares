@@ -38,7 +38,6 @@ func TestGroupBasic(t *testing.T) {
 func TestGroupMiddleware(t *testing.T) {
 	app := New()
 
-	// Middleware that adds a header
 	authMiddleware := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Auth", "authenticated")
@@ -79,7 +78,6 @@ func TestGroupNestedGroups(t *testing.T) {
 		return ctx.JSON(http.StatusOK, makeSingleStringMap("version", "v2"))
 	})
 
-	// Test v1
 	req1 := newTestReq("GET", "/api/v1/users", nil)
 	rr1 := httptest.NewRecorder()
 	app.ServeHTTP(rr1, req1)
@@ -91,7 +89,6 @@ func TestGroupNestedGroups(t *testing.T) {
 		t.Error("Expected v1 response")
 	}
 
-	// Test v2
 	req2 := newTestReq("GET", "/api/v2/users", nil)
 	rr2 := httptest.NewRecorder()
 	app.ServeHTTP(rr2, req2)
@@ -136,7 +133,6 @@ func TestGroupNestedMiddleware(t *testing.T) {
 		t.Errorf("Expected status 200, got %d", rr.Code)
 	}
 
-	// Both middleware should be applied
 	if rr.Header().Get("X-Middleware-1") != "applied" {
 		t.Error("Expected middleware 1 to be applied")
 	}

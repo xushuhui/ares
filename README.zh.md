@@ -10,7 +10,7 @@
 - **标准库优先**：使用 Go 标准库（slog、encoding/json）
 - **简洁的 API**：清晰直观的处理器签名
 - **路由**：使用 `http.ServeMux` 匹配 HTTP 方法和路径参数
-- **优雅关闭**：内置优雅关闭服务器支持
+- [Server 与 App](#server-与-app) 统一管理 HTTP、定时任务和消息消费者
 - **中间件**：包含日志和恢复中间件
 - **丰富的生态系统**：提供扩展中间件和应用模板
 
@@ -220,7 +220,7 @@ app.StaticFile("/favicon.ico", "./favicon.ico")  // 提供单个文件
 
 全局中间件须在首条路由之前注册。以 `/` 结尾的路径精确匹配。多段路径可用 `/files/{path...}`，也支持 `/files/*` 配合 `ctx.Param("*")`。未显式注册 HEAD 时由 GET 处理。路径规范化遵循 ServeMux，冲突模式在注册时触发 panic。
 
-从 Chi 迁移时，将原来的 `Get` 和 `Route` 调用改为 `MethodFunc` 和 `Group`。用 `Method` 注册指定方法的 http.Handler，用 `Handle` 匹配所有方法。正则约束移到中间件。框架不再暴露嵌入的路由器及 Chi 专属 API。
+Ares 在内部使用私有的 `http.ServeMux`。用 `MethodFunc` 注册 `http.HandlerFunc`，用 `Method` 注册指定方法的 `http.Handler`，用 `Handle` 匹配所有方法。通过 `Group` 共享路径前缀，在中间件中校验路径参数。
 
 #### 路由组
 
@@ -484,9 +484,17 @@ logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 app := ares.New(ares.WithLogger(logger))
 ```
 
-### 服务器接口
+### Server 与 App
 
-Ares 使用 `Server` 接口来实现服务器，允许灵活性和可测试性：
+只提供 HTTP 时，用 `router.Run(":8080")` 即可。需要同时启动 HTTP、定时任务或消息消费者时，把每个服务作为一个 `ares.Server` 交给 `ares.NewApp`。只运行后台任务时也可以省略 HTTP。
+
+| 类型 | 职责 |
+| --- | --- |
+| `*ares.Ares` | 实现 `http.Handler`，负责路由和 HTTP 中间件 |
+| `ares.Server` | 管理单个服务的启动、运行和停止。`ares.NewHTTPServer` 将路由器包装为 HTTP 服务 |
+| `*ares.App` | 并发启动同一进程中的服务，统一处理退出信号、停止和错误汇总 |
+
+#### 实现 Server 接口
 
 ```go
 type Server interface {
@@ -495,55 +503,76 @@ type Server interface {
 }
 ```
 
-框架提供了一个 HTTP 服务器实现（`httpServer`），由 `Run` 方法内部使用。您也可以创建自定义服务器实现：
+- `Start` 阻塞到服务退出，启动期间也要响应上下文取消。若只启动一个 goroutine 就返回，App 会把提前返回的 `nil` 视为意外退出。
+- `Stop` 应支持与 `Start` 并发执行和重复调用。先停止接收新工作，再处理在途工作。即使 `Stop` 先返回，`Start` 也应等到资源释放后再返回。
+- 接口只依赖标准库的 `context.Context`。HTTP 请求使用 `*ares.Context`，定时任务和消费者可以保留各自的处理函数签名。
+
+#### 多服务启动
+
+把下例保存为 `main.go` 并运行 `go run .`。访问 `http://127.0.0.1:8080/ping` 可看到 JSON 响应，终端每秒打印一次心跳。按 Ctrl+C 同时停止两个服务。
 
 ```go
-// 创建自定义 HTTP 服务器
-server := ares.NewHTTPServer(":8080", app, app.Logger(),
-    ares.WithReadTimeout(15*time.Second),
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/xushuhui/ares"
 )
 
-// 手动启动服务器
-go func() {
-    if err := server.Start(context.Background()); err != nil {
-        log.Fatal(err)
-    }
-}()
+type heartbeat struct {
+	stop chan struct{}
+	once sync.Once
+}
 
-// 使用上下文停止服务器
-ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-defer cancel()
-server.Stop(ctx)
+var _ ares.Server = (*heartbeat)(nil)
+
+func (h *heartbeat) Start(ctx context.Context) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-h.stop:
+			return nil
+		case <-ticker.C:
+			log.Print("heartbeat")
+		}
+	}
+}
+
+func (h *heartbeat) Stop(context.Context) error {
+	h.once.Do(func() { close(h.stop) })
+	return nil
+}
+
+func main() {
+	router := ares.New()
+	router.GET("/ping", func(c *ares.Context) error {
+		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
+	})
+
+	httpServer := ares.NewHTTPServer("127.0.0.1:8080", router, router.Logger())
+	worker := &heartbeat{stop: make(chan struct{})}
+	app := ares.NewApp(httpServer, worker)
+	if err := app.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
 ```
 
-**对于程序化控制**，直接使用 Server 接口：
+示例的心跳服务只运行一次，重新启动时要创建新实例。使用定时表达式或 Kafka 消费组时，参见 [Cron 和 Kafka 示例](https://github.com/xushuhui/ares-contrib/tree/master/examples/servers)。
 
-```go
-app := ares.New()
+#### 退出与错误处理
 
-// 创建具有显式控制的服务器
-server := ares.NewHTTPServer(":8080", app, app.Logger())
-
-// 在 goroutine 中启动服务器
-go func() {
-    if err := server.Start(context.Background()); err != nil {
-        log.Fatal(err)
-    }
-}()
-
-// 从另一个 goroutine 或信号处理器停止服务器
-ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-defer cancel()
-server.Stop(ctx)
-```
-
-这种设计允许：
-- **关注点分离**：Ares 处理路由，Server 处理生命周期
-- **无循环引用**：清晰的依赖关系图
-- **自定义服务器实现**：易于实现 HTTPS、HTTP/2、gRPC
-- **更好的可测试性**：模拟服务器而不影响 Ares
-- **显式控制**：清晰的服务器生命周期所有权
-
+1. `app.Run()` 监听 SIGINT 和 SIGTERM。由上层管理信号时，改用阻塞的 `app.Start(ctx)`，取消 `ctx` 即可请求退出。
+2. 收到退出请求或任一服务退出时，App 取消共享运行上下文，并用独立的 10 秒超时上下文并发调用所有服务的 `Stop`。同一进程中的服务会一起停止，需要隔离故障时可分进程部署。
+3. `app.Stop(ctx)` 可从另一个 goroutine 请求停止。传入的期限只限制这次调用等待多久。App 会等待所有 `Start` 和 `Stop` 返回，用 `errors.Join` 合并错误。忽略取消的服务可能让退出超过 10 秒。等 `Run` 或 `Start` 返回后再关闭共享数据库连接池。
 
 ## 示例
 
@@ -558,6 +587,7 @@ ares/
 ├── router.go                # http.ServeMux 路由与中间件链
 ├── context.go               # 基于 sync.Pool 复用的请求上下文
 ├── limits.go                # JSON 请求体与 multipart 上传限制
+├── app.go                   # App 多服务启动与退出协调
 ├── server.go                # Server 接口与优雅关闭实现
 ├── errors/                  # 结构化 HTTP 错误定义
 ├── internal/
@@ -728,14 +758,3 @@ aresctl --help
 ---
 
 **由 Ares 社区用 ❤️ 构建**
-
-## 多服务启动
-
-```go
-func run(router *ares.Ares, workers ...ares.Server) error {
-    httpServer := ares.NewHTTPServer(":8080", router, router.Logger())
-    return ares.NewApp(append([]ares.Server{httpServer}, workers...)...).Run()
-}
-```
-
-`Run` 监听 SIGINT 和 SIGTERM，也可用 `Start(ctx)` 自行控制取消。各 Server 的 Start 应阻塞运行，启动期间也要响应取消，Stop 要支持并发和重复调用。任一服务意外退出时，App 会用独立的 10 秒上下文并发调用 Stop，等待所有服务返回。见 [Cron 和 Kafka 示例](https://github.com/xushuhui/ares-contrib/tree/master/examples/servers)。

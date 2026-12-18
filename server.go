@@ -14,7 +14,6 @@ type Server interface {
 	Stop(context.Context) error
 }
 
-// httpServer implements Server interface for HTTP server
 type httpServer struct {
 	addr    string
 	handler http.Handler
@@ -29,8 +28,6 @@ func NewHTTPServer(addr string, handler http.Handler, logger *slog.Logger, opts 
 	return newHTTPServer(addr, handler, logger, resolveServerOptions(opts...))
 }
 
-// newHTTPServer builds a *httpServer from already-resolved options, so
-// callers that already have a ServerOptions (Run) don't re-parse opts.
 func newHTTPServer(addr string, handler http.Handler, logger *slog.Logger, options ServerOptions) *httpServer {
 	if logger == nil {
 		logger = slog.Default()

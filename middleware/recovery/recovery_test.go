@@ -26,7 +26,6 @@ func TestRecovery(t *testing.T) {
 
 	handler.ServeHTTP(rr, req)
 
-	// Check response
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("Expected status 500, got %d", rr.Code)
 	}
@@ -35,7 +34,6 @@ func TestRecovery(t *testing.T) {
 		t.Error("Expected error message in response")
 	}
 
-	// Check log output
 	logOutput := buf.String()
 	if !strings.Contains(logOutput, "panic recovered") {
 		t.Error("Expected log to contain 'panic recovered'")
@@ -154,7 +152,6 @@ func TestRecoveryNoPanic(t *testing.T) {
 		t.Error("Expected normal response")
 	}
 
-	// Should not log anything when no panic
 	logOutput := buf.String()
 	if strings.Contains(logOutput, "panic") {
 		t.Error("Should not log panic when there is none")
@@ -243,7 +240,6 @@ func TestRecoveryLogFields(t *testing.T) {
 }
 
 func TestRecoveryDefaultLogger(t *testing.T) {
-	// Test that default logger is used when none provided
 	middleware := New()
 
 	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

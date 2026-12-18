@@ -32,12 +32,10 @@ func TestLogger(t *testing.T) {
 
 	handler.ServeHTTP(rr, req)
 
-	// Check response
 	if rr.Code != http.StatusOK {
 		t.Errorf("Expected status 200, got %d", rr.Code)
 	}
 
-	// Check log output
 	logOutput := buf.String()
 	if !strings.Contains(logOutput, "request") {
 		t.Error("Expected log to contain 'request'")
@@ -70,7 +68,6 @@ func TestLoggerWithSkipPaths(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	// Test skipped path
 	req1 := httptest.NewRequestWithContext(context.Background(), "GET", "/health", nil)
 	rr1 := httptest.NewRecorder()
 	handler.ServeHTTP(rr1, req1)
@@ -79,7 +76,6 @@ func TestLoggerWithSkipPaths(t *testing.T) {
 		t.Error("Expected no log for skipped path /health")
 	}
 
-	// Test non-skipped path
 	req2 := httptest.NewRequestWithContext(context.Background(), "GET", "/api", nil)
 	rr2 := httptest.NewRecorder()
 	handler.ServeHTTP(rr2, req2)
@@ -161,7 +157,6 @@ func TestLoggerStatusCodes(t *testing.T) {
 			handler.ServeHTTP(rr, req)
 
 			logOutput := buf.String()
-			// Check if log contains the status code as a number
 			statusStr := string(rune('0'+tt.statusCode/100)) + string(rune('0'+(tt.statusCode/10)%10)) + string(rune('0'+tt.statusCode%10))
 			if !strings.Contains(logOutput, statusStr) && !strings.Contains(logOutput, "status") {
 				t.Errorf("Expected log to contain status information for code %d, got: %s", tt.statusCode, logOutput)
@@ -187,7 +182,6 @@ func TestLoggerDuration(t *testing.T) {
 	handler.ServeHTTP(rr, req)
 
 	logOutput := buf.String()
-	// Should log the duration
 	if !strings.Contains(logOutput, "duration") {
 		t.Error("Expected log to contain 'duration' field")
 	}
@@ -222,7 +216,6 @@ func TestLoggerDifferentMethods(t *testing.T) {
 }
 
 func TestLoggerDefaultLogger(t *testing.T) {
-	// Test that default logger is used when none provided
 	middleware := New()
 
 	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -270,8 +263,7 @@ func TestLoggerWithHandlerError(t *testing.T) {
 	testError := errors.New("test handler error")
 
 	handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Fill the error box the logger middleware installed on the request
-		// context, simulating what ares.wrapHandler does on a handler error.
+		// Simulate ares.wrapHandler reporting a handler error.
 		if box, ok := r.Context().Value(contextkeys.HandlerError).(*contextkeys.ErrorBox); ok {
 			box.Err = testError
 		}
@@ -330,7 +322,6 @@ func TestLoggerWithoutError(t *testing.T) {
 	handler.ServeHTTP(rr, req)
 
 	logOutput := buf.String()
-	// Should not contain error field or error message when no error occurs
 	if strings.Contains(logOutput, `"error"`) {
 		t.Error("Expected log not to contain 'error' field when no error occurs")
 	}

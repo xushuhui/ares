@@ -14,7 +14,7 @@
 
 Ares is a zero-dependency Go HTTP framework. Requires Go 1.24.5 or newer.
 
-- Routes use net/http.ServeMux. Use Group and MethodFunc in place of embedded Chi APIs. GET serves HEAD by default. Validate regex constraints in middleware.
+- Routes use net/http.ServeMux. Replace the old Get and Route methods with MethodFunc and Group. GET serves HEAD by default. Validate regex constraints in middleware.
 - Shutdown waits for active requests, reports deadline failures and closes remaining connections on timeout.
 - JSON encoding completes before the response is committed. Bind accepts one JSON value and trailing whitespace. Return its error to send 400 for malformed input or 413 for oversized bodies.
 - Default accepts options and shares one slog logger. Context, access logs and recovery share response tracking for status, bytes, flushing and hijacking.

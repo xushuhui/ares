@@ -90,10 +90,8 @@ func TestNewHTTPServer(t *testing.T) {
 				t.Fatal("Expected server to be created, got nil")
 			}
 
-			// Check that it implements Server interface
 			var _ Server = server //nolint:staticcheck
 
-			// Check internal type
 			if fmt.Sprintf("%T", server) != tt.wantType {
 				t.Errorf("Expected server type %s, got %T", tt.wantType, server)
 			}
@@ -101,7 +99,6 @@ func TestNewHTTPServer(t *testing.T) {
 	}
 }
 
-// startedTestServer is a real TCP server started on an ephemeral port.
 type startedTestServer struct {
 	server   Server
 	addr     string
@@ -159,7 +156,6 @@ func startTestHTTPServer(t *testing.T, handler http.Handler) *startedTestServer 
 	return ts
 }
 
-// waitStart waits for Start to return and returns its error.
 func (ts *startedTestServer) waitStart(t *testing.T) error {
 	t.Helper()
 	select {
@@ -178,7 +174,6 @@ func TestHTTPServerStartStop(t *testing.T) {
 	})
 	ts := startTestHTTPServer(t, handler)
 
-	// Test that server is responding
 	getReq, err := http.NewRequestWithContext(context.Background(), "GET", "http://"+ts.addr, nil)
 	if err != nil {
 		t.Fatalf("Failed to create request: %v", err)
@@ -193,7 +188,6 @@ func TestHTTPServerStartStop(t *testing.T) {
 		t.Errorf("Expected status 200, got %d", resp.StatusCode)
 	}
 
-	// Stop server
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -201,7 +195,6 @@ func TestHTTPServerStartStop(t *testing.T) {
 		t.Fatalf("Failed to stop server: %v", err)
 	}
 
-	// Check that start didn't return an error (server closed gracefully)
 	if startErr := ts.waitStart(t); startErr != nil && !errors.Is(startErr, http.ErrServerClosed) {
 		t.Errorf("Expected no error or ErrServerClosed, got: %v", startErr)
 	}
@@ -215,7 +208,6 @@ func TestHTTPServerStopBeforeStart(t *testing.T) {
 
 	server := NewHTTPServer(":0", handler, logger)
 
-	// Stop server before starting - should not error
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
 
@@ -276,7 +268,6 @@ func TestHTTPServerMultipleStops(t *testing.T) {
 	})
 	ts := startTestHTTPServer(t, handler)
 
-	// Stop server multiple times - should not error
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel1()
 
@@ -302,13 +293,12 @@ func TestHTTPServerInvalidAddress(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	// Try to bind to an invalid address
 	server := NewHTTPServer("invalid:address:format", handler, logger)
 
 	err := server.Start(context.Background())
 	if err == nil {
 		t.Error("Expected error for invalid address, got nil")
-		_ = server.Stop(context.Background()) // Clean up if somehow it started
+		_ = server.Stop(context.Background())
 	}
 }
 
@@ -318,7 +308,6 @@ func TestHTTPServerPortInUse(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	// Get a free port and immediately bind to it
 	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", ":0")
 	if err != nil {
 		t.Fatal("Failed to get free port:", err)
@@ -329,14 +318,13 @@ func TestHTTPServerPortInUse(t *testing.T) {
 	addr := fmt.Sprintf(":%d", port)
 	server := NewHTTPServer(addr, handler, logger)
 
-	// Try to start server on the same port - should fail
 	err = server.Start(context.Background())
 	if err == nil {
 		t.Error("Expected error for port in use, got nil")
-		_ = server.Stop(context.Background()) // Clean up if somehow it started
+		_ = server.Stop(context.Background())
 	}
 
-	_ = listener.Close() // Clean up
+	_ = listener.Close()
 }
 
 func TestHTTPServerContextCancel(t *testing.T) {
@@ -345,12 +333,11 @@ func TestHTTPServerContextCancel(t *testing.T) {
 	})
 	ts := startTestHTTPServer(t, handler)
 
-	// Try to stop with a cancelled context - should still work but may timeout
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // Cancel immediately
+	cancel()
 
 	err := ts.server.Stop(ctx)
-	// Should not fail even with cancelled context, but might timeout quickly
+	// Shutdown can finish before Stop observes cancellation.
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Errorf("Unexpected error with cancelled context: %v", err)
 	}
@@ -360,7 +347,6 @@ func TestHTTPServerContextCancel(t *testing.T) {
 	}
 }
 
-// Benchmark server creation
 func BenchmarkNewHTTPServer(b *testing.B) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

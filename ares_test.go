@@ -38,7 +38,6 @@ func TestDefault(t *testing.T) {
 		t.Fatal("Expected app to be created")
 	}
 
-	// Test that middleware is applied
 	handlerCalled := false
 	app.GET("/test", func(ctx *Context) error {
 		handlerCalled = true
@@ -104,7 +103,6 @@ func TestDefaultRecoveryMiddleware(t *testing.T) {
 func TestDefaultMiddlewareOrder(t *testing.T) {
 	app := Default()
 
-	// Add a custom middleware after default
 	middlewareCalled := false
 	app.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -132,19 +130,16 @@ func TestDefaultMiddlewareOrder(t *testing.T) {
 }
 
 func TestNewVsDefault(t *testing.T) {
-	// Test that New() doesn't have middleware
 	appNew := New()
 	appNew.GET("/test", func(ctx *Context) error {
 		return ctx.JSON(http.StatusOK, makeSingleStringMap("status", "ok"))
 	})
 
-	// Test that Default() has middleware
 	appDefault := Default()
 	appDefault.GET("/test", func(ctx *Context) error {
 		return ctx.JSON(http.StatusOK, makeSingleStringMap("status", "ok"))
 	})
 
-	// Both should work
 	req := newTestReq("GET", "/test", nil)
 
 	rr1 := httptest.NewRecorder()
@@ -161,15 +156,12 @@ func TestNewVsDefault(t *testing.T) {
 }
 
 func TestLoggerMiddlewareWithHandlerError(t *testing.T) {
-	// Create a buffer to capture log output
 	var buf bytes.Buffer
 	customLogger := slog.New(slog.NewJSONHandler(&buf, nil))
 
-	// Create app with custom logger
 	app := New(WithLogger(customLogger))
 	app.Use(logger.New(logger.WithLogger(customLogger)))
 
-	// Add a handler that returns an error
 	testError := errors.New("test handler error")
 	app.GET("/error", func(ctx *Context) error {
 		return testError
@@ -180,7 +172,6 @@ func TestLoggerMiddlewareWithHandlerError(t *testing.T) {
 
 	app.ServeHTTP(rr, req)
 
-	// Check response status
 	if rr.Code != http.StatusInternalServerError {
 		t.Errorf("Expected status 500, got %d", rr.Code)
 	}
@@ -194,7 +185,6 @@ func TestLoggerMiddlewareWithHandlerError(t *testing.T) {
 		t.Error("Expected raw handler error not to be exposed in response body")
 	}
 
-	// Check that logger middleware logged the error
 	logOutput := buf.String()
 	if !strings.Contains(logOutput, "test handler error") {
 		t.Error("Expected logger middleware to log the handler error")
@@ -208,15 +198,12 @@ func TestLoggerMiddlewareWithHandlerError(t *testing.T) {
 }
 
 func TestLoggerMiddlewareWithoutError(t *testing.T) {
-	// Create a buffer to capture log output
 	var buf bytes.Buffer
 	customLogger := slog.New(slog.NewJSONHandler(&buf, nil))
 
-	// Create app with custom logger
 	app := New(WithLogger(customLogger))
 	app.Use(logger.New(logger.WithLogger(customLogger)))
 
-	// Add a handler that succeeds
 	app.GET("/success", func(ctx *Context) error {
 		return ctx.JSON(http.StatusOK, makeSingleStringMap("status", "ok"))
 	})
@@ -226,12 +213,10 @@ func TestLoggerMiddlewareWithoutError(t *testing.T) {
 
 	app.ServeHTTP(rr, req)
 
-	// Check response status
 	if rr.Code != http.StatusOK {
 		t.Errorf("Expected status 200, got %d", rr.Code)
 	}
 
-	// Check that logger middleware did not log an error
 	logOutput := buf.String()
 	if strings.Contains(logOutput, `"error"`) {
 		t.Error("Expected log not to contain 'error' field when handler succeeds")
